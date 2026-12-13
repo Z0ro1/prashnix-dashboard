@@ -28,12 +28,15 @@ const tscCmd = [
   `"${path.join(adminRoot, 'src', 'lib', 'idUtils.ts')}"`,
   `"${path.join(adminRoot, 'src', 'lib', 'curriculumAi.ts')}"`,
   `"${path.join(adminRoot, 'src', 'lib', 'geminiServer.ts')}"`,
+  `"${path.join(adminRoot, 'src', 'lib', 'pdfClientChunker.ts')}"`,
 ].join(' ');
 execSync(tscCmd, { cwd: adminRoot });
 
 const idUtils = await import(pathToFileURL(path.join(outDir, 'idUtils.js')).href);
 const curriculumAi = await import(pathToFileURL(path.join(outDir, 'curriculumAi.js')).href);
 const geminiServer = await import(pathToFileURL(path.join(outDir, 'geminiServer.js')).href);
+const pdfClientChunker = await import(pathToFileURL(path.join(outDir, 'pdfClientChunker.js')).href);
+const { PDFDocument } = await import('pdf-lib');
 
 test('idUtils rejects 28-char legacy IDs and generates collision-free 6-digit IDs', () => {
   assert.equal(idUtils.isValid6DigitId('node_wt_1794043979569.l1.q_1'), false);
@@ -171,4 +174,79 @@ test('buildExtractionPrompt includes custom instructions and beginner_only filte
   assert.ok(prompt.includes('Keep tone extra simple.'));
   assert.ok(prompt.includes('difficultyLevel 1 or 2'));
   assert.ok(prompt.includes('Pages 1 to 4'));
+});
+
+test('slicePdfIntoAdaptiveChunks splits multi-page PDF into small uploadable chunks in memory', async () => {
+  const doc = await PDFDocument.create();
+  for (let i = 0; i < 9; i++) {
+    doc.addPage([200, 200]);
+  }
+  const rawBytes = await doc.save();
+  const sliced = await pdfClientChunker.slicePdfIntoAdaptiveChunks(rawBytes.buffer, {
+    targetPagesPerChunk: 4,
+    maxChunkBytes: 500 * 1024,
+  });
+
+  assert.equal(sliced.totalPages, 9);
+  assert.equal(sliced.oversizedSinglePages.length, 0);
+  assert.equal(sliced.chunks.length, 3);
+  assert.equal(sliced.chunks[0].startPage, 1);
+  assert.equal(sliced.chunks[0].endPage, 4);
+  assert.equal(sliced.chunks[1].startPage, 5);
+  assert.equal(sliced.chunks[1].endPage, 8);
+  assert.equal(sliced.chunks[2].startPage, 9);
+  assert.equal(sliced.chunks[2].endPage, 9);
+});
+
+test('safeParseJsonResponse handles Vercel 413 Request Entity Too Large text cleanly', async () => {
+  const fake413 = new Response('Request Entity Too Large', { status: 413 });
+  const parsed = await pdfClientChunker.safeParseJsonResponse(fake413);
+  assert.equal(parsed.ok, false);
+  assert.equal(parsed.status, 413);
+  assert.match(parsed.errorMessage, /HTTP 413.*4\.5 MB/i);
+});
+
+test('resolvePipelineSummary never shows Done or 100% when chunks fail', () => {
+  const allFailed = pdfClientChunker.resolvePipelineSummary({
+    totalPlannedChunks: 3,
+    succeededChunks: 0,
+    failedChunks: 3,
+    extractedCount: 0,
+    hadIngestError: false,
+    hadSliceError: false,
+    extractionScope: 'all_sorted',
+  });
+  assert.equal(allFailed.outcome, 'failed');
+  assert.ok(allFailed.progressPercent < 100);
+  assert.equal(allFailed.steps[3], 'failed');
+  assert.equal(allFailed.steps[4], 'waiting');
+  assert.equal(allFailed.steps[5], 'waiting');
+  assert.equal(allFailed.steps[6], 'waiting');
+
+  const partial = pdfClientChunker.resolvePipelineSummary({
+    totalPlannedChunks: 4,
+    succeededChunks: 3,
+    failedChunks: 1,
+    extractedCount: 72,
+    hadIngestError: false,
+    hadSliceError: false,
+    extractionScope: 'all_sorted',
+  });
+  assert.equal(partial.outcome, 'partial');
+  assert.equal(partial.progressPercent, 75);
+  assert.equal(partial.steps[3], 'partial');
+  assert.equal(partial.steps[6], 'partial');
+
+  const success = pdfClientChunker.resolvePipelineSummary({
+    totalPlannedChunks: 4,
+    succeededChunks: 4,
+    failedChunks: 0,
+    extractedCount: 100,
+    hadIngestError: false,
+    hadSliceError: false,
+    extractionScope: 'all_sorted',
+  });
+  assert.equal(success.outcome, 'success');
+  assert.equal(success.progressPercent, 100);
+  assert.equal(success.steps[6], 'done');
 });

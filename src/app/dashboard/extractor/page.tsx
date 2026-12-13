@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import {
+  AlertTriangle,
   BookOpen,
   Calendar,
   Calendar as CalendarIcon,
@@ -22,6 +23,7 @@ import {
   Terminal,
   Upload,
   X,
+  XCircle,
 } from 'lucide-react';
 import Papa from 'papaparse';
 import { useFeedback } from '@/components/FeedbackDialog';
@@ -41,6 +43,14 @@ import {
   SubjectKey,
 } from '@/lib/curriculumAi';
 import { generateUnique6DigitId, isValid6DigitId } from '@/lib/idUtils';
+import {
+  MAX_VERCEL_CHUNK_BYTES,
+  PipelineOutcome,
+  resolvePipelineSummary,
+  safeParseJsonResponse,
+  slicePdfIntoAdaptiveChunks,
+  StepStatus,
+} from '@/lib/pdfClientChunker';
 import { fetchExistingQuestionDisplayIds } from '@/lib/supabaseDisplayIds';
 import { saveWeeklyTest, WeeklyTestQuestion } from '@/lib/weeklyTestService';
 
@@ -107,9 +117,17 @@ export default function PdfExtractorPage() {
   const [progressPercent, setProgressPercent] = useState<number>(0);
   const [processingStatus, setProcessingStatus] = useState<string>('');
   const [elapsedSeconds, setElapsedSeconds] = useState<number>(0);
-  const [currentStep, setCurrentStep] = useState<number>(1);
+  const [pipelineOutcome, setPipelineOutcome] = useState<PipelineOutcome>('idle');
+  const [stepStates, setStepStates] = useState<Record<1 | 2 | 3 | 4 | 5 | 6, StepStatus>>({
+    1: 'waiting',
+    2: 'waiting',
+    3: 'waiting',
+    4: 'waiting',
+    5: 'waiting',
+    6: 'waiting',
+  });
   const [pipelineLogs, setPipelineLogs] = useState<
-    { time: string; msg: string; type?: 'info' | 'success' | 'warn' }[]
+    { time: string; msg: string; type?: 'info' | 'success' | 'warn' | 'error' }[]
   >([]);
 
   // Extracted Data
@@ -274,9 +292,9 @@ export default function PdfExtractorPage() {
     setPdfFiles((prev) => prev.filter((_, i) => i !== index));
   };
 
-  const addPipelineLog = (msg: string, type: 'info' | 'success' | 'warn' = 'info') => {
+  const addPipelineLog = (msg: string, type: 'info' | 'success' | 'warn' | 'error' = 'info') => {
     const time = new Date().toLocaleTimeString('en-IN', { hour12: false });
-    setPipelineLogs((prev) => [...prev.slice(-40), { time, msg, type }]);
+    setPipelineLogs((prev) => [...prev.slice(-60), { time, msg, type }]);
   };
 
   const handleStartBatchExtraction = async () => {
@@ -292,10 +310,12 @@ export default function PdfExtractorPage() {
     }
 
     setIsExtracting(true);
+    setPipelineOutcome('running');
     setProgressPercent(4);
     setElapsedSeconds(0);
-    setCurrentStep(1);
+    setExtractedQuestions([]);
     setRateStatus('ready');
+    setStepStates({ 1: 'running', 2: 'waiting', 3: 'waiting', 4: 'waiting', 5: 'waiting', 6: 'waiting' });
 
     const nowStr = () => new Date().toLocaleTimeString('en-IN', { hour12: false });
     setPipelineLogs([
@@ -308,7 +328,7 @@ export default function PdfExtractorPage() {
       },
     ]);
 
-    setProcessingStatus(`Preparing ${pdfFiles.length} PDF paper(s) & fetching unique ID registry...`);
+    setProcessingStatus(`Reading PDF(s) in browser & preparing chunks (<3.2 MB each)...`);
 
     const timerInterval = setInterval(() => {
       setElapsedSeconds((prev) => prev + 1);
@@ -319,221 +339,234 @@ export default function PdfExtractorPage() {
     const collected: ExtractedQuestion[] = [];
     let detectedTitle = detectedExamTitle;
 
+    let totalPlannedChunks = 0;
+    let succeededChunks = 0;
+    let failedChunks = 0;
+    let hadIngestError = false;
+    let hadSliceError = false;
+
     try {
       for (let i = 0; i < pdfFiles.length; i++) {
         const file = pdfFiles[i];
         setCurrentFileIdx(i);
-        setCurrentStep(1);
+        setStepStates((prev) => ({ ...prev, 1: 'running' }));
         addPipelineLog(
-          `[File ${i + 1}/${pdfFiles.length}] Inspecting "${file.name}" (${(file.size / (1024 * 1024)).toFixed(2)} MB)...`
+          `[File ${i + 1}/${pdfFiles.length}] Reading "${file.name}" (${(file.size / (1024 * 1024)).toFixed(2)} MB) locally in browser...`
         );
 
-        const infoFormData = new FormData();
-        infoFormData.append('file', file);
-        infoFormData.append('action', 'get_info');
-
-        let totalPages = 1;
+        let fileBytes: ArrayBuffer;
+        let sliceResult: Awaited<ReturnType<typeof slicePdfIntoAdaptiveChunks>>;
         try {
-          const infoRes = await fetch('/api/ai/extract-pdf', {
-            method: 'POST',
-            body: infoFormData,
+          fileBytes = await file.arrayBuffer();
+          setStepStates((prev) => ({ ...prev, 1: 'done', 2: 'running' }));
+          setProcessingStatus(`Analyzing pages & splitting "${file.name}" under Vercel 4.5 MB cap...`);
+
+          const targetPages = extractionDepth === 'weekly_test_100' && file.size <= MAX_VERCEL_CHUNK_BYTES ? 20 : 4;
+          sliceResult = await slicePdfIntoAdaptiveChunks(fileBytes, {
+            targetPagesPerChunk: targetPages,
+            maxChunkBytes: MAX_VERCEL_CHUNK_BYTES,
           });
-          if (infoRes.ok) {
-            const infoData = (await infoRes.json()) as { totalPages?: number };
-            totalPages = infoData.totalPages || 1;
-          }
-        } catch {
-          // fallback to 1 chunk
+        } catch (readErr: unknown) {
+          hadIngestError = true;
+          const msg = readErr instanceof Error ? readErr.message : 'Unable to parse PDF in browser.';
+          addPipelineLog(`[File ${i + 1}] Ingest error: ${msg}`, 'error');
+          setStepStates((prev) => ({ ...prev, 1: 'failed' }));
+          continue;
         }
 
-        setCurrentStep(2);
-        addPipelineLog(`"${file.name}" detected ${totalPages} page(s).`);
+        const { totalPages, chunks, oversizedSinglePages } = sliceResult;
+        addPipelineLog(
+          `"${file.name}" has ${totalPages} page(s) → prepared ${chunks.length} upload chunk(s) (each ≤ 3.2 MB).`
+        );
 
-        if (extractionDepth === 'weekly_test_100' && totalPages <= 16) {
-          setCurrentStep(3);
-          setProgressPercent(Math.min(85, Math.round(((i + 0.4) / pdfFiles.length) * 85 + 8)));
-          setProcessingStatus(`Extracting 100-question Weekly Test paper from "${file.name}"...`);
-
-          const formData = new FormData();
-          formData.append('file', file);
-          formData.append('model', selectedModel);
-          formData.append('extractionDepth', 'weekly_test_100');
-          formData.append('extractionScope', extractionScope);
-          formData.append('customPrompt', customPrompt);
-          formData.append('excludeDisplayIds', Array.from(usedDisplayIds).slice(0, 500).join(','));
-          if (customApiKey.trim()) formData.append('apiKey', customApiKey.trim());
-
-          const res = await fetch('/api/ai/extract-pdf', { method: 'POST', body: formData });
-          const data = (await res.json()) as {
-            error?: string;
-            examTitle?: string;
-            questions?: ExtractedQuestion[];
-            usage?: { totalTokenCount?: number };
-            rateLimited?: boolean;
-          };
-
-          setSessionRequestsCount((prev) => prev + 2);
-          if (data.usage?.totalTokenCount) {
-            setSessionTokensUsed((prev) => prev + (data.usage?.totalTokenCount || 0));
-          }
-          if (res.status === 429 || data.rateLimited) {
-            setRateStatus('rate_limited');
-          }
-          if (!res.ok) {
-            throw new Error(data.error || `Failed to process ${file.name}`);
-          }
-
-          if (data.examTitle && !detectedTitle) {
-            detectedTitle = data.examTitle;
-            setDetectedExamTitle(data.examTitle);
-            setTestTitle(data.examTitle);
-          }
-
-          for (const q of data.questions || []) {
-            const norm = q.questionText.trim().toLowerCase();
-            if (!seenTexts.has(norm)) {
-              seenTexts.add(norm);
-              const safeId = isValid6DigitId(q.displayId) && !usedDisplayIds.has(q.displayId)
-                ? q.displayId
-                : generateUnique6DigitId(usedDisplayIds);
-              usedDisplayIds.add(safeId);
-              collected.push({ ...q, displayId: safeId });
-            }
-          }
-          setExtractedQuestions([...collected]);
-        } else {
-          const PAGES_PER_CHUNK = 4;
-          const totalChunks = Math.ceil(totalPages / PAGES_PER_CHUNK);
-
+        if (oversizedSinglePages.length > 0) {
+          hadSliceError = true;
+          const pageList = oversizedSinglePages
+            .map((p) => `p.${p.page} (${(p.byteLength / (1024 * 1024)).toFixed(2)} MB)`)
+            .join(', ');
           addPipelineLog(
-            `Splitting ${totalPages} page(s) into ${totalChunks} chunk(s) (${PAGES_PER_CHUNK} pages/chunk)...`
+            `Skipped oversized scanned page(s) > 3.2 MB: ${pageList}. Compress PDF images to process these pages.`,
+            'warn'
+          );
+        }
+
+        if (chunks.length === 0) {
+          hadSliceError = true;
+          setStepStates((prev) => ({ ...prev, 2: 'failed' }));
+          continue;
+        }
+
+        setStepStates((prev) => ({
+          ...prev,
+          2: oversizedSinglePages.length > 0 ? 'partial' : 'done',
+          3: 'running',
+        }));
+
+        totalPlannedChunks += chunks.length;
+
+        const useWeeklyDualBatch =
+          extractionDepth === 'weekly_test_100' && chunks.length === 1 && chunks[0].byteLength <= MAX_VERCEL_CHUNK_BYTES;
+
+        for (let c = 0; c < chunks.length; c++) {
+          const chunk = chunks[c];
+          const chunkLabel = `Pages ${chunk.startPage}-${chunk.endPage} (${c + 1}/${chunks.length}, ${(
+            chunk.byteLength /
+            (1024 * 1024)
+          ).toFixed(2)} MB)`;
+
+          const fileShare = 1 / pdfFiles.length;
+          const chunkFraction = (c + 0.3) / chunks.length;
+          const prog = Math.min(92, Math.round((i * fileShare + chunkFraction * fileShare) * 84 + 8));
+          setProgressPercent(prog);
+          setProcessingStatus(
+            `[${chunkLabel}] Extracting MCQs & sorting Easy → Hard... (${collected.length} Qs extracted)`
           );
 
-          for (let c = 0; c < totalChunks; c++) {
-            const startPage = c * PAGES_PER_CHUNK + 1;
-            const endPage = Math.min(totalPages, (c + 1) * PAGES_PER_CHUNK);
-            const chunkLabel = `Pages ${startPage}-${endPage} (${c + 1}/${totalChunks})`;
+          const chunkBlob = new Blob([new Uint8Array(chunk.bytes)], { type: 'application/pdf' });
+          const chunkFile = new File([chunkBlob], `slice_${chunk.startPage}_${chunk.endPage}.pdf`, {
+            type: 'application/pdf',
+          });
 
-            setCurrentStep(3);
-            const fileShare = 1 / pdfFiles.length;
-            const chunkFraction = (c + 0.35) / totalChunks;
-            const prog = Math.min(92, Math.round((i * fileShare + chunkFraction * fileShare) * 86 + 6));
-            setProgressPercent(prog);
-            setProcessingStatus(
-              `[${chunkLabel}] Extracting & classifying subjects + Easy→Hard... (${collected.length} Qs ready)`
-            );
+          const chunkForm = new FormData();
+          chunkForm.append('file', chunkFile);
+          chunkForm.append('model', selectedModel);
+          chunkForm.append('extractionDepth', useWeeklyDualBatch ? 'weekly_test_100' : 'bulk_unlimited');
+          chunkForm.append('extractionScope', extractionScope);
+          chunkForm.append('customPrompt', customPrompt);
+          chunkForm.append('excludeDisplayIds', Array.from(usedDisplayIds).slice(0, 500).join(','));
+          if (customApiKey.trim()) chunkForm.append('apiKey', customApiKey.trim());
 
-            const chunkForm = new FormData();
-            chunkForm.append('file', file);
-            chunkForm.append('model', selectedModel);
-            chunkForm.append('extractionDepth', 'bulk_unlimited');
-            chunkForm.append('extractionScope', extractionScope);
-            chunkForm.append('customPrompt', customPrompt);
-            chunkForm.append('startPage', String(startPage));
-            chunkForm.append('endPage', String(endPage));
-            chunkForm.append('excludeDisplayIds', Array.from(usedDisplayIds).slice(0, 500).join(','));
-            if (customApiKey.trim()) chunkForm.append('apiKey', customApiKey.trim());
+          try {
+            const res = await fetch('/api/ai/extract-pdf', { method: 'POST', body: chunkForm });
+            const parsedRes = await safeParseJsonResponse<{
+              error?: string;
+              examTitle?: string;
+              modelUsed?: string;
+              questions?: ExtractedQuestion[];
+              usage?: { totalTokenCount?: number };
+              rateLimited?: boolean;
+            }>(res);
 
-            try {
-              setCurrentStep(4);
-              const res = await fetch('/api/ai/extract-pdf', { method: 'POST', body: chunkForm });
-              const data = (await res.json()) as {
-                error?: string;
-                examTitle?: string;
-                modelUsed?: string;
-                questions?: ExtractedQuestion[];
-                usage?: { totalTokenCount?: number };
-                rateLimited?: boolean;
-              };
+            setSessionRequestsCount((prev) => prev + (useWeeklyDualBatch ? 2 : 1));
+            if (parsedRes.data?.usage?.totalTokenCount) {
+              setSessionTokensUsed((prev) => prev + (parsedRes.data?.usage?.totalTokenCount || 0));
+            }
+            if (parsedRes.status === 429 || parsedRes.data?.rateLimited) {
+              setRateStatus('rate_limited');
+            }
 
-              setSessionRequestsCount((prev) => prev + 1);
-              if (data.usage?.totalTokenCount) {
-                setSessionTokensUsed((prev) => prev + (data.usage?.totalTokenCount || 0));
-              }
-              if (res.status === 429 || data.rateLimited) {
-                setRateStatus('rate_limited');
-              }
+            if (!parsedRes.ok || !parsedRes.data) {
+              failedChunks++;
+              addPipelineLog(
+                `[${chunkLabel}] Failed: ${parsedRes.errorMessage || 'Server error'}`,
+                'error'
+              );
+              continue;
+            }
 
-              if (!res.ok) {
-                addPipelineLog(`[${chunkLabel}] Skipped: ${data.error || 'Chunk failed'}`, 'warn');
-                continue;
-              }
+            succeededChunks++;
+            const data = parsedRes.data;
 
-              if (data.examTitle && !detectedTitle) {
-                detectedTitle = data.examTitle;
-                setDetectedExamTitle(data.examTitle);
-                setTestTitle(data.examTitle);
-              }
+            if (data.examTitle && !detectedTitle) {
+              detectedTitle = data.examTitle;
+              setDetectedExamTitle(data.examTitle);
+              setTestTitle(data.examTitle);
+            }
 
-              let addedCount = 0;
-              for (const q of data.questions || []) {
-                const norm = q.questionText.trim().toLowerCase();
-                if (!seenTexts.has(norm)) {
-                  seenTexts.add(norm);
-                  const safeId = isValid6DigitId(q.displayId) && !usedDisplayIds.has(q.displayId)
+            let addedCount = 0;
+            for (const q of data.questions || []) {
+              const norm = q.questionText.trim().toLowerCase();
+              if (!seenTexts.has(norm)) {
+                seenTexts.add(norm);
+                const safeId =
+                  isValid6DigitId(q.displayId) && !usedDisplayIds.has(q.displayId)
                     ? q.displayId
                     : generateUnique6DigitId(usedDisplayIds);
-                  usedDisplayIds.add(safeId);
-                  collected.push({ ...q, displayId: safeId });
-                  addedCount++;
-                }
+                usedDisplayIds.add(safeId);
+                collected.push({ ...q, displayId: safeId });
+                addedCount++;
               }
-
-              setCurrentStep(5);
-              const sortedLive = sortQuestionsEasyToHard(collected).map((q, idx) => ({
-                ...q,
-                rowIndex: idx + 1,
-              }));
-              setExtractedQuestions(sortedLive);
-
-              const completedProg = Math.min(
-                95,
-                Math.round((i * fileShare + ((c + 1) / totalChunks) * fileShare) * 86 + 6)
-              );
-              setProgressPercent(completedProg);
-
-              addPipelineLog(
-                `[${chunkLabel}] Extracted ${addedCount} Qs • Tokens: ${
-                  data.usage?.totalTokenCount?.toLocaleString() || 'n/a'
-                } • Running total: ${sortedLive.length}`,
-                'success'
-              );
-            } catch (chunkErr: unknown) {
-              addPipelineLog(
-                `[${chunkLabel}] Network error: ${chunkErr instanceof Error ? chunkErr.message : 'Retrying next chunk'}`,
-                'warn'
-              );
             }
+
+            const sortedLive = sortQuestionsEasyToHard(collected).map((q, idx) => ({
+              ...q,
+              rowIndex: idx + 1,
+            }));
+            setExtractedQuestions(sortedLive);
+
+            if (sortedLive.length > 0) {
+              setStepStates((prev) => ({ ...prev, 4: 'running', 5: 'running' }));
+            }
+
+            const completedProg = Math.min(
+              95,
+              Math.round((i * fileShare + ((c + 1) / chunks.length) * fileShare) * 84 + 8)
+            );
+            setProgressPercent(completedProg);
+
+            addPipelineLog(
+              `[${chunkLabel}] Extracted ${addedCount} Qs • Tokens: ${
+                data.usage?.totalTokenCount?.toLocaleString() || '0'
+              } • Running total: ${sortedLive.length}`,
+              'success'
+            );
+          } catch (chunkErr: unknown) {
+            failedChunks++;
+            addPipelineLog(
+              `[${chunkLabel}] Error: ${chunkErr instanceof Error ? chunkErr.message : 'Request failed'}`,
+              'error'
+            );
           }
         }
       }
 
-      // Final global sort Easy -> Hard within subjects & reindex
       const finalSorted = sortQuestionsEasyToHard(collected).map((q, idx) => ({
         ...q,
         rowIndex: idx + 1,
       }));
-
-      setCurrentStep(6);
-      setProgressPercent(100);
-      setProcessingStatus(`Completed! ${finalSorted.length} questions classified & sorted Easy → Hard.`);
       setExtractedQuestions(finalSorted);
-      setShowQuestionsList(true);
+      setShowQuestionsList(finalSorted.length > 0);
 
-      addPipelineLog(
-        `Complete: ${finalSorted.length} unique questions tagged by Subject + Level 1–5 with unique 6-digit IDs.`,
-        'success'
-      );
+      const summary = resolvePipelineSummary({
+        totalPlannedChunks,
+        succeededChunks,
+        failedChunks,
+        extractedCount: finalSorted.length,
+        hadIngestError,
+        hadSliceError,
+        extractionScope,
+      });
 
-      toast(
-        'success',
-        'Extraction Complete',
-        `Extracted and sorted ${finalSorted.length} questions across ${pdfFiles.length} PDF(s).`
-      );
+      setPipelineOutcome(summary.outcome);
+      setProgressPercent(summary.progressPercent);
+      setProcessingStatus(summary.statusMessage);
+      setStepStates(summary.steps);
+
+      if (summary.outcome === 'failed') {
+        setRateStatus((prev) => (prev === 'rate_limited' ? 'rate_limited' : 'error'));
+        addPipelineLog(summary.statusMessage, 'error');
+        customAlert('Extraction Failed', summary.statusMessage, 'error');
+      } else if (summary.outcome === 'partial') {
+        addPipelineLog(summary.statusMessage, 'warn');
+        toast('warning', 'Extraction Incomplete', summary.statusMessage);
+      } else {
+        addPipelineLog(
+          `Complete: ${finalSorted.length} unique questions categorized across 4 subjects, sorted Easy → Hard with unique 6-digit IDs.`,
+          'success'
+        );
+        toast(
+          'success',
+          'Extraction Complete',
+          `Extracted and sorted ${finalSorted.length} questions across ${pdfFiles.length} PDF(s).`
+        );
+      }
     } catch (err: unknown) {
       setRateStatus('error');
+      setPipelineOutcome('failed');
+      setStepStates({ 1: 'done', 2: 'done', 3: 'failed', 4: 'waiting', 5: 'waiting', 6: 'waiting' });
       const msg = err instanceof Error ? err.message : 'Error extracting questions from PDF.';
-      addPipelineLog(`Extraction halted: ${msg}`, 'warn');
+      setProcessingStatus(msg);
+      addPipelineLog(`Extraction halted: ${msg}`, 'error');
       customAlert('Extraction Failed', msg, 'error');
     } finally {
       clearInterval(timerInterval);
@@ -607,20 +640,22 @@ export default function PdfExtractorPage() {
         }),
       });
 
-      const data = (await res.json()) as {
+      const parsedWarmup = await safeParseJsonResponse<{
         error?: string;
         questions?: ExtractedQuestion[];
         usage?: { totalTokenCount?: number };
-      };
+      }>(res);
 
       setSessionRequestsCount((prev) => prev + 1);
-      if (data.usage?.totalTokenCount) {
-        setSessionTokensUsed((prev) => prev + (data.usage?.totalTokenCount || 0));
+      if (parsedWarmup.data?.usage?.totalTokenCount) {
+        setSessionTokensUsed((prev) => prev + (parsedWarmup.data?.usage?.totalTokenCount || 0));
       }
 
-      if (!res.ok) {
-        throw new Error(data.error || 'Failed to generate warmup questions');
+      if (!parsedWarmup.ok || !parsedWarmup.data) {
+        throw new Error(parsedWarmup.errorMessage || 'Failed to generate warmup questions');
       }
+
+      const data = parsedWarmup.data;
 
       const newItems = (data.questions || []).map((q) => ({
         ...q,
@@ -1098,7 +1133,7 @@ export default function PdfExtractorPage() {
       <div className="bg-white p-6 rounded-xl border border-slate-200 space-y-4">
         <div className="flex items-center justify-between">
           <h2 className="font-medium text-slate-900 text-sm">Upload PDF exam papers or question banks</h2>
-          <span className="text-xs text-slate-400">Up to 25 MB per file • Auto 4-page chunking</span>
+          <span className="text-xs text-slate-400">Any size PDF • Browser auto-slices ≤ 3.2 MB chunks</span>
         </div>
 
         <input
@@ -1203,12 +1238,22 @@ export default function PdfExtractorPage() {
                   </h3>
                   <span
                     className={`text-[11px] font-medium px-2 py-0.5 rounded border ${
-                      isExtracting
+                      pipelineOutcome === 'running'
                         ? 'bg-slate-900 text-white border-slate-900'
-                        : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                        : pipelineOutcome === 'success'
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                        : pipelineOutcome === 'partial'
+                        ? 'bg-amber-50 text-amber-800 border-amber-200'
+                        : 'bg-rose-50 text-rose-700 border-rose-200'
                     }`}
                   >
-                    {isExtracting ? 'Live' : 'Complete'}
+                    {pipelineOutcome === 'running'
+                      ? 'Live'
+                      : pipelineOutcome === 'success'
+                      ? 'Complete'
+                      : pipelineOutcome === 'partial'
+                      ? 'Incomplete'
+                      : 'Failed'}
                   </span>
                 </div>
                 <p className="text-xs text-slate-500 mt-0.5">
@@ -1244,50 +1289,77 @@ export default function PdfExtractorPage() {
             </div>
             <div className="w-full bg-slate-100 rounded-full h-2.5 overflow-hidden border border-slate-200">
               <div
-                className="bg-slate-900 h-full rounded-full transition-all duration-300"
+                className={`h-full rounded-full transition-all duration-300 ${
+                  pipelineOutcome === 'failed'
+                    ? 'bg-rose-600'
+                    : pipelineOutcome === 'partial'
+                    ? 'bg-amber-500'
+                    : 'bg-slate-900'
+                }`}
                 style={{ width: `${progressPercent}%` }}
               />
             </div>
           </div>
 
-          {/* 6-Step Stepper */}
+          {/* 6-Step Honest Stepper */}
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
-            {[
-              { id: 1, title: '1. Ingest PDF', desc: 'Load pages' },
-              { id: 2, title: '2. Slice chunks', desc: '4 pages/batch' },
-              { id: 3, title: '3. Extract MCQs', desc: 'All questions' },
-              { id: 4, title: '4. Subject split', desc: '4 core pillars' },
-              { id: 5, title: '5. Easy → Hard', desc: 'Levels 1–5 + IDs' },
-              { id: 6, title: '6. Ready', desc: 'Stage or publish' },
-            ].map((step) => {
-              const isPassed = currentStep > step.id || (!isExtracting && progressPercent === 100);
-              const isCurrent = isExtracting && currentStep === step.id;
+            {(
+              [
+                { id: 1, title: '1. Ingest PDF', desc: 'Read in browser' },
+                { id: 2, title: '2. Slice chunks', desc: '≤ 3.2 MB batches' },
+                { id: 3, title: '3. Extract MCQs', desc: 'Gemini OCR' },
+                { id: 4, title: '4. Subject split', desc: '4 core pillars' },
+                { id: 5, title: '5. Easy → Hard', desc: 'Levels 1–5 + IDs' },
+                { id: 6, title: '6. Ready', desc: 'Stage or publish' },
+              ] as const
+            ).map((step) => {
+              const status = stepStates[step.id];
+              const cardClass =
+                status === 'running'
+                  ? 'bg-slate-900 border-slate-900 text-white'
+                  : status === 'done'
+                  ? 'bg-slate-50 border-slate-200 text-slate-800'
+                  : status === 'partial'
+                  ? 'bg-amber-50/70 border-amber-300 text-amber-950'
+                  : status === 'failed'
+                  ? 'bg-rose-50/80 border-rose-300 text-rose-950'
+                  : 'bg-white border-slate-200 text-slate-400';
+
               return (
-                <div
-                  key={step.id}
-                  className={`p-2.5 rounded-lg border text-left transition-colors ${
-                    isCurrent
-                      ? 'bg-slate-900 border-slate-900 text-white'
-                      : isPassed
-                      ? 'bg-slate-50 border-slate-200 text-slate-800'
-                      : 'bg-white border-slate-200 text-slate-400'
-                  }`}
-                >
+                <div key={step.id} className={`p-2.5 rounded-lg border text-left transition-colors ${cardClass}`}>
                   <div className="text-[11px] font-mono mb-0.5">
-                    {isPassed ? (
+                    {status === 'done' ? (
                       <span className="inline-flex items-center gap-1 text-emerald-700">
                         <CheckCircle2 size={11} /> Done
                       </span>
-                    ) : isCurrent ? (
+                    ) : status === 'running' ? (
                       <span className="inline-flex items-center gap-1 text-white">
                         <RefreshCw size={11} className="animate-spin" /> Running
+                      </span>
+                    ) : status === 'partial' ? (
+                      <span className="inline-flex items-center gap-1 text-amber-800">
+                        <AlertTriangle size={11} /> Incomplete
+                      </span>
+                    ) : status === 'failed' ? (
+                      <span className="inline-flex items-center gap-1 text-rose-700">
+                        <XCircle size={11} /> Failed
                       </span>
                     ) : (
                       'Waiting'
                     )}
                   </div>
                   <div className="font-medium text-xs truncate">{step.title}</div>
-                  <div className={`text-[10px] truncate ${isCurrent ? 'text-slate-300' : 'text-slate-400'}`}>
+                  <div
+                    className={`text-[10px] truncate ${
+                      status === 'running'
+                        ? 'text-slate-300'
+                        : status === 'failed'
+                        ? 'text-rose-700'
+                        : status === 'partial'
+                        ? 'text-amber-700'
+                        : 'text-slate-400'
+                    }`}
+                  >
                     {step.desc}
                   </div>
                 </div>
@@ -1315,6 +1387,8 @@ export default function PdfExtractorPage() {
                     className={
                       log.type === 'success'
                         ? 'text-emerald-400 font-medium'
+                        : log.type === 'error'
+                        ? 'text-rose-400 font-medium'
                         : log.type === 'warn'
                         ? 'text-amber-400'
                         : 'text-slate-200'
