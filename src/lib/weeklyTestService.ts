@@ -1,4 +1,6 @@
 import { supabase } from './supabase';
+import { generateUnique6DigitIds } from './idUtils';
+import { fetchExistingQuestionDisplayIds } from './supabaseDisplayIds';
 
 export interface WeeklyTestQuestion {
   id: string;
@@ -265,10 +267,13 @@ export async function saveWeeklyTest(test: {
 
   if (lessonErr || !newLesson) throw lessonErr || new Error('Failed to create weekly test lesson');
 
-  // 4. Batch Insert 100 questions
+  // 4. Batch Insert 100 questions with collision-free 6-digit display IDs
+  const existingDisplayIds = await fetchExistingQuestionDisplayIds();
+  const uniqueDisplayIds = generateUnique6DigitIds(test.questions.length, existingDisplayIds);
+
   const questionPayloads = test.questions.map((q, idx) => ({
     lesson_id: newLesson.id,
-    display_id: `${lessonDisplayId}.q_${idx + 1}`,
+    display_id: uniqueDisplayIds[idx],
     is_global_pool: false,
     question_type: 'multiple_choice',
     content: {
@@ -277,6 +282,7 @@ export async function saveWeeklyTest(test: {
       explanation: q.explanation,
       pyq_year: 2026,
       district_tag: test.exam_type,
+      subject_tag: q.subjectTag || null,
     },
     correct_answer: q.correctAnswer || q.correctOption,
   }));

@@ -37,7 +37,14 @@ import {
 import Link from 'next/link';
 import Papa from 'papaparse';
 import { useFeedback } from '@/components/FeedbackDialog';
-import { generateRandom6DigitId } from '@/lib/idUtils';
+import { generateUnique6DigitId, isValid6DigitId } from '@/lib/idUtils';
+import { fetchExistingQuestionDisplayIds } from '@/lib/supabaseDisplayIds';
+import {
+  normalizeDifficulty,
+  normalizeSubject,
+  sortQuestionsEasyToHard,
+  SUBJECT_CATALOG,
+} from '@/lib/curriculumAi';
 
 export const DEFAULT_LESSON_TITLES = [
   'पायाभूत संकल्पना व सराव',
@@ -91,18 +98,25 @@ interface QuestionItem {
     explanation?: string;
     pyq_year?: number | null;
     district_tag?: string | null;
+    subject_tag?: string | null;
+    topic?: string | null;
+    difficulty_level?: number | null;
   };
 }
 
 // --- IMPORT STAGING TYPES ---
 interface StagedImportRow {
   id: string;
+  displayId?: string;
   rowIndex: number;
   unitTitle: string;
   unitColor?: string;
   nodeTitle: string;
   nodeType?: string;
   lessonTitle: string;
+  subject?: string;
+  topic?: string;
+  difficultyLevel?: number;
   questionText: string;
   options: string[];
   correctAnswer: string;
@@ -197,6 +211,7 @@ export default function CurriculumBuilderPage() {
 
   // Auto-partition configuration (5 to 6 lessons per node)
   const [hierarchyMode, setHierarchyMode] = useState<'auto_partition' | 'strict_csv'>('auto_partition');
+  const [allowPartialFinalLesson, setAllowPartialFinalLesson] = useState<boolean>(true);
   const [lessonsPerNode, setLessonsPerNode] = useState<number>(5);
   const [detectedExamTitle, setDetectedExamTitle] = useState<string>('');
   const [consolidateCustomTitle, setConsolidateCustomTitle] = useState<string>('');
@@ -493,19 +508,21 @@ export default function CurriculumBuilderPage() {
 
   const QUESTIONS_PER_LESSON = 25;
 
-  // Helper to partition rows of a node into strictly 25 questions per lesson.
-  // Incomplete last lessons (< 25 questions) are aborted.
+  // Helper to sort node questions Easy -> Hard and partition into 25-question lessons.
   const partitionNodeQuestions = (
     nodeQuestions: StagedImportRow[],
     targetLessonsCount: number,
-    mode: 'auto_partition' | 'strict_csv'
+    mode: 'auto_partition' | 'strict_csv',
+    allowPartial: boolean = allowPartialFinalLesson
   ): {
     lessons: { lessonTitle: string; lessonIndex: number; rows: StagedImportRow[] }[];
     abortedRows: StagedImportRow[];
   } => {
+    const sortedNodeQuestions = sortQuestionsEasyToHard(nodeQuestions);
+
     if (mode === 'strict_csv') {
       const lessonMap = new Map<string, StagedImportRow[]>();
-      for (const row of nodeQuestions) {
+      for (const row of sortedNodeQuestions) {
         const title = row.lessonTitle || 'Lesson 1';
         if (!lessonMap.has(title)) lessonMap.set(title, []);
         lessonMap.get(title)!.push(row);
@@ -515,46 +532,45 @@ export default function CurriculumBuilderPage() {
       const abortedRows: StagedImportRow[] = [];
 
       lessonMap.forEach((rows, title) => {
-        if (rows.length < QUESTIONS_PER_LESSON) {
-          // Incomplete lesson: abort all rows
-          abortedRows.push(...rows);
+        const sortedLessonRows = sortQuestionsEasyToHard(rows);
+        if (sortedLessonRows.length < QUESTIONS_PER_LESSON && !allowPartial) {
+          abortedRows.push(...sortedLessonRows);
         } else {
-          // Full lesson: take exactly 25 questions
           lessons.push({
             lessonTitle: title,
             lessonIndex: idx++,
-            rows: rows.slice(0, QUESTIONS_PER_LESSON),
+            rows: sortedLessonRows.slice(0, QUESTIONS_PER_LESSON),
           });
-          if (rows.length > QUESTIONS_PER_LESSON) {
-            abortedRows.push(...rows.slice(QUESTIONS_PER_LESSON));
+          if (sortedLessonRows.length > QUESTIONS_PER_LESSON) {
+            abortedRows.push(...sortedLessonRows.slice(QUESTIONS_PER_LESSON));
           }
         }
       });
       return { lessons, abortedRows };
     }
 
-    // Auto-partition mode:
-    // Determine number of full 25-question lessons available
-    const fullLessonCount = Math.floor(nodeQuestions.length / QUESTIONS_PER_LESSON);
-    // If targetLessonsCount is > 0 (e.g. 5 or 6), limit up to that count; if 0, create all full lessons
+    // Auto-partition mode: chunk Easy -> Hard into 25-Q lessons
+    const fullLessonCount = Math.floor(sortedNodeQuestions.length / QUESTIONS_PER_LESSON);
+    const hasPartial = sortedNodeQuestions.length % QUESTIONS_PER_LESSON > 0 && allowPartial;
+    const totalNeeded = fullLessonCount + (hasPartial ? 1 : 0);
     const maxLessons = targetLessonsCount > 0 ? targetLessonsCount : 999;
-    const numLessons = Math.min(maxLessons, fullLessonCount);
+    const numLessons = Math.min(maxLessons, totalNeeded);
 
     const lessons: { lessonTitle: string; lessonIndex: number; rows: StagedImportRow[] }[] = [];
-    const totalAllocated = numLessons * QUESTIONS_PER_LESSON;
+    let totalAllocated = 0;
 
     for (let i = 0; i < numLessons; i++) {
       const defaultName = DEFAULT_LESSON_TITLES[i] || `सराव भाग ${i + 1}`;
+      const slice = sortedNodeQuestions.slice(i * QUESTIONS_PER_LESSON, (i + 1) * QUESTIONS_PER_LESSON);
+      totalAllocated += slice.length;
       lessons.push({
         lessonTitle: `Lesson ${i + 1}: ${defaultName}`,
         lessonIndex: i + 1,
-        rows: nodeQuestions.slice(i * QUESTIONS_PER_LESSON, (i + 1) * QUESTIONS_PER_LESSON),
+        rows: slice,
       });
     }
 
-    // Leftover questions that cannot form a full 25-question lesson (or exceed the cap) are aborted
-    const abortedRows = nodeQuestions.slice(totalAllocated);
-
+    const abortedRows = sortedNodeQuestions.slice(totalAllocated);
     return { lessons, abortedRows };
   };
 
@@ -1260,9 +1276,11 @@ Do you want to proceed?`,
           if (error) throw error;
         } else {
           const parentLesson = lessons.find((l) => l.id === selectedParentId);
+          const existingIds = await fetchExistingQuestionDisplayIds();
+          const uniqueDisplayId = generateUnique6DigitId(existingIds);
           const { error } = await supabase.from('questions').insert({
             lesson_id: parentLesson?.id,
-            display_id: generateRandom6DigitId(),
+            display_id: uniqueDisplayId,
             is_global_pool: false,
             question_type: 'multiple_choice',
             content: contentPayload,
@@ -1528,6 +1546,9 @@ Do you want to proceed?`,
 
             parsedStagedRows.push({
               id: `staged_${Date.now()}_${i}_${Math.random().toString(36).substring(2, 6)}`,
+              displayId: isValid6DigitId(String(row['Question ID'] ?? ''))
+                ? String(row['Question ID']).trim()
+                : undefined,
               rowIndex: i + 1,
               unitTitle: uTitle,
               unitColor: uColor.startsWith('#') ? uColor : '#4f46e5',
@@ -1536,6 +1557,11 @@ Do you want to proceed?`,
                 ? nType
                 : 'learning',
               lessonTitle: lTitle,
+              subject: row['Subject'] ? normalizeSubject(String(row['Subject']), qText) : undefined,
+              topic: row['Topic'] ? String(row['Topic']).trim() : undefined,
+              difficultyLevel: row['Difficulty (1-5)']
+                ? normalizeDifficulty(row['Difficulty (1-5)'], 3)
+                : undefined,
               questionText: qText,
               options: [optA, optB, optC, optD].filter((o) => o !== ''),
               correctAnswer: correctText,
@@ -1648,11 +1674,12 @@ Do you want to proceed?`,
     setImportProgress('Fetching latest curriculum state from database...');
 
     try {
-      // 0. FETCH FRESH HIERARCHY DIRECTLY FROM SUPABASE TO PREVENT OUT-OF-SYNC CONFLICTS
-      const [unitsRes, nodesRes, lessonsRes] = await Promise.all([
+      // 0. FETCH FRESH HIERARCHY & UNIQUE DISPLAY ID REGISTRY DIRECTLY FROM SUPABASE
+      const [unitsRes, nodesRes, lessonsRes, existingDisplayIds] = await Promise.all([
         supabase.from('units').select('*').order('order_index', { ascending: true }),
         supabase.from('nodes').select('*').order('order_index', { ascending: true }),
         supabase.from('lessons').select('*').order('order_index', { ascending: true }),
+        fetchExistingQuestionDisplayIds(),
       ]);
 
       if (unitsRes.error) throw unitsRes.error;
@@ -1784,7 +1811,8 @@ Do you want to proceed?`,
           const { lessons: partitions, abortedRows } = partitionNodeQuestions(
             nodeRows,
             lessonsPerNode,
-            hierarchyMode
+            hierarchyMode,
+            allowPartialFinalLesson
           );
           totalGeneratedLessons += partitions.length;
           totalAbortedQuestionsCount += abortedRows.length;
@@ -1822,17 +1850,21 @@ Do you want to proceed?`,
               currentLessons.push(newLesson);
             }
 
-            p.rows.forEach((r, idx) => {
-              const qNum = idx + 1;
-              const uniqueSuffix = `${Date.now().toString(36)}_${idx}_${Math.random().toString(36).substring(2, 7)}`;
+            p.rows.forEach((r) => {
               const qText = r.editedText || r.questionText;
               const qOptions = (r.editedOptions && r.editedOptions.length > 0 ? r.editedOptions : r.options).filter(Boolean);
               const qAns = (r.editedCorrectAnswer || r.correctAnswer || qOptions[0] || 'A').trim();
               const qExp = r.editedExplanation || r.explanation || '';
+              const chosenDisplayId =
+                r.displayId && isValid6DigitId(r.displayId) && !existingDisplayIds.has(r.displayId)
+                  ? (existingDisplayIds.add(r.displayId), r.displayId)
+                  : generateUnique6DigitId(existingDisplayIds);
+              const resolvedSubject = r.subject ? normalizeSubject(r.subject, qText) : null;
+              const resolvedDiff = r.difficultyLevel ? normalizeDifficulty(r.difficultyLevel, 3) : null;
 
               allQuestionPayloads.push({
                 lesson_id: lessonRecord.id,
-                display_id: generateRandom6DigitId(),
+                display_id: chosenDisplayId,
                 is_global_pool: false,
                 question_type: 'multiple_choice',
                 content: {
@@ -1841,6 +1873,9 @@ Do you want to proceed?`,
                   explanation: qExp,
                   pyq_year: r.pyqYear || '2026',
                   district_tag: r.districtTag || '',
+                  subject_tag: resolvedSubject ? SUBJECT_CATALOG[resolvedSubject].marathiLabel : null,
+                  topic: r.topic || null,
+                  difficulty_level: resolvedDiff,
                 },
                 correct_answer: qAns,
               });
@@ -1888,17 +1923,21 @@ Do you want to proceed?`,
 
         setImportProgress(`Importing ${rowsToImport.length} questions into "${parentLesson.title}"...`);
 
-        const questionPayloads = rowsToImport.map((r, idx) => {
-          const qNum = idx + 1;
-          const uniqueSuffix = `${Date.now().toString(36)}_${idx}_${Math.random().toString(36).substring(2, 7)}`;
+        const questionPayloads = sortQuestionsEasyToHard(rowsToImport).map((r) => {
           const qText = r.editedText || r.questionText;
           const qOptions = (r.editedOptions && r.editedOptions.length > 0 ? r.editedOptions : r.options).filter(Boolean);
           const qAns = (r.editedCorrectAnswer || r.correctAnswer || qOptions[0] || 'A').trim();
           const qExp = r.editedExplanation || r.explanation || '';
+          const chosenDisplayId =
+            r.displayId && isValid6DigitId(r.displayId) && !existingDisplayIds.has(r.displayId)
+              ? (existingDisplayIds.add(r.displayId), r.displayId)
+              : generateUnique6DigitId(existingDisplayIds);
+          const resolvedSubject = r.subject ? normalizeSubject(r.subject, qText) : null;
+          const resolvedDiff = r.difficultyLevel ? normalizeDifficulty(r.difficultyLevel, 3) : null;
 
           return {
             lesson_id: parentLesson.id,
-            display_id: generateRandom6DigitId(),
+            display_id: chosenDisplayId,
             is_global_pool: false,
             question_type: 'multiple_choice',
             content: {
@@ -1907,6 +1946,9 @@ Do you want to proceed?`,
               explanation: qExp,
               pyq_year: r.pyqYear || '2026',
               district_tag: r.districtTag || '',
+              subject_tag: resolvedSubject ? SUBJECT_CATALOG[resolvedSubject].marathiLabel : null,
+              topic: r.topic || null,
+              difficulty_level: resolvedDiff,
             },
             correct_answer: qAns,
           };
@@ -1992,7 +2034,8 @@ Do you want to proceed?`,
       const { lessons: parts, abortedRows } = partitionNodeQuestions(
         nodeRows,
         lessonsPerNode,
-        hierarchyMode
+        hierarchyMode,
+        allowPartialFinalLesson
       );
       totalLessonsCount += parts.length;
       totalAbortedQuestionsCount += abortedRows.length;
@@ -2008,7 +2051,7 @@ Do you want to proceed?`,
       abortedQuestionsCount: totalAbortedQuestionsCount,
       skippedCount: stagedRows.filter((r) => r.status === 'skipped').length,
     };
-  }, [stagedRows, hierarchyMode, lessonsPerNode]);
+  }, [stagedRows, hierarchyMode, lessonsPerNode, allowPartialFinalLesson]);
 
   // Answer distribution stats for pre-flight review to detect single-option skew
   const answerDistributionStats = useMemo(() => {
@@ -3012,13 +3055,32 @@ Do you want to proceed?`,
                                 </button>
                               </div>
 
-                              <div className="flex gap-2.5 mb-3 pr-16">
+                              <div className="flex items-start gap-2.5 mb-3 pr-16">
                                 <div className="bg-indigo-100 text-indigo-700 font-bold rounded-full w-6 h-6 flex items-center justify-center shrink-0 text-xs mt-0.5">
                                   {idx + 1}
                                 </div>
-                                <p className="font-semibold text-gray-900 text-base leading-snug">
-                                  {q.content?.text || 'Untitled Question'}
-                                </p>
+                                <div className="flex-1 space-y-1">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    {q.display_id && (
+                                      <span className="font-mono text-[10px] px-1.5 py-0.5 bg-slate-100 text-slate-700 border border-slate-200 rounded">
+                                        #{q.display_id}
+                                      </span>
+                                    )}
+                                    {q.content?.difficulty_level && (
+                                      <span className="text-[10px] font-medium px-1.5 py-0.5 bg-slate-100 text-slate-700 rounded">
+                                        L{q.content.difficulty_level}
+                                      </span>
+                                    )}
+                                    {q.content?.subject_tag && (
+                                      <span className="text-[10px] px-1.5 py-0.5 bg-slate-100 text-slate-600 rounded">
+                                        {q.content.subject_tag}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <p className="font-semibold text-gray-900 text-base leading-snug">
+                                    {q.content?.text || 'Untitled Question'}
+                                  </p>
+                                </div>
                               </div>
 
                               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mb-3 pl-8">
@@ -3188,6 +3250,15 @@ Do you want to proceed?`,
                     <span className="px-2 py-0.5 bg-rose-100 rounded text-rose-800 font-semibold">B: {answerDistributionStats.percentages.B}%</span>
                     <span className="px-2 py-0.5 bg-rose-100 rounded text-rose-800 font-semibold">C: {answerDistributionStats.percentages.C}%</span>
                     <span className="px-2 py-0.5 bg-rose-100 rounded text-rose-800 font-semibold">D: {answerDistributionStats.percentages.D}%</span>
+                    <label className="inline-flex items-center gap-1.5 bg-white px-2.5 py-1 rounded-lg border border-indigo-200 text-[11px] font-medium text-slate-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={allowPartialFinalLesson}
+                        onChange={(e) => setAllowPartialFinalLesson(e.target.checked)}
+                        className="rounded border-slate-300 text-slate-900"
+                      />
+                      <span>Keep partial final lesson (&lt; 25 Qs)</span>
+                    </label>
                   </div>
                 </div>
               </div>
@@ -3315,6 +3386,15 @@ Do you want to proceed?`,
                     >
                       Consolidate into 1 exam node ({Math.floor(stagedRows.filter((r) => r.status !== 'skipped').length / 25)} lessons x 25 qs)
                     </button>
+                    <label className="inline-flex items-center gap-1.5 bg-white px-2.5 py-1 rounded-lg border border-indigo-200 text-[11px] font-medium text-slate-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={allowPartialFinalLesson}
+                        onChange={(e) => setAllowPartialFinalLesson(e.target.checked)}
+                        className="rounded border-slate-300 text-slate-900"
+                      />
+                      <span>Keep partial final lesson (&lt; 25 Qs)</span>
+                    </label>
                   </div>
                 </div>
               </div>
@@ -3736,7 +3816,8 @@ Do you want to proceed?`,
                             const { lessons: partitions, abortedRows } = partitionNodeQuestions(
                               nodeRows,
                               lessonsPerNode,
-                              hierarchyMode
+                              hierarchyMode,
+                              allowPartialFinalLesson
                             );
 
                             return (
@@ -3760,7 +3841,7 @@ Do you want to proceed?`,
                                       </span>
                                     )}
                                     <span className="text-[11px] font-bold text-indigo-700 bg-white border border-indigo-200 px-2 py-0.5 rounded-full">
-                                      {partitions.length} Lessons • {partitions.length * 25} Qs (25/lesson)
+                                      {partitions.length} Lessons • {partitions.reduce((acc, p) => acc + p.rows.length, 0)} Qs
                                     </span>
                                   </div>
                                 </div>
@@ -3786,7 +3867,7 @@ Do you want to proceed?`,
                                           </div>
                                           <span className="text-[11px] text-emerald-700 font-bold bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded shrink-0 flex items-center gap-1">
                                             <Check size={11} className="text-emerald-600" />
-                                            25 Qs
+                                            {p.rows.length} Qs
                                           </span>
                                         </div>
                                       ))}

@@ -20,6 +20,14 @@ import {
   Plus,
 } from 'lucide-react';
 import { useFeedback } from '@/components/FeedbackDialog';
+import { generateUnique6DigitId, isValid6DigitId } from '@/lib/idUtils';
+import {
+  DIFFICULTY_RUBRIC,
+  DifficultyLevel,
+  normalizeDifficulty,
+  SUBJECT_CATALOG,
+  SUBJECT_ORDER,
+} from '@/lib/curriculumAi';
 
 interface QuestionItem {
   id: string;
@@ -35,6 +43,8 @@ interface QuestionItem {
     pyq_year?: number | null;
     district_tag?: string | null;
     subject_tag?: string | null;
+    topic?: string | null;
+    difficulty_level?: number | null;
   };
 }
 
@@ -109,6 +119,7 @@ export default function QuestionBankPage() {
   // Edit Question State
   const [editingQuestion, setEditingQuestion] = useState<QuestionItem | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
+  const [fixingLegacyIds, setFixingLegacyIds] = useState(false);
   const [editForm, setEditForm] = useState({
     text: '',
     options: ['', '', '', ''],
@@ -116,7 +127,53 @@ export default function QuestionBankPage() {
     explanation: '',
     pyq_year: '',
     district_tag: '',
+    subject_tag: '',
+    difficulty_level: 3,
   });
+
+  const legacyIdsCount = useMemo(
+    () => questions.filter((q) => !isValid6DigitId(q.display_id)).length,
+    [questions]
+  );
+
+  const handleFixLegacyIds = () => {
+    if (legacyIdsCount === 0) return;
+    confirm({
+      title: `Standardize ${legacyIdsCount} Question IDs?`,
+      message:
+        'Replaces long/non-standard display IDs (like node_wt_...) with clean unique 6-digit numeric IDs without changing question UUIDs or user history.',
+      confirmText: 'Fix IDs Now',
+      onConfirm: async () => {
+        setFixingLegacyIds(true);
+        try {
+          const usedIds = new Set<string>(
+            questions.map((q) => q.display_id).filter((id) => isValid6DigitId(id))
+          );
+          const toFix = questions.filter((q) => !isValid6DigitId(q.display_id));
+          const updatedMap = new Map<string, string>();
+
+          for (const q of toFix) {
+            const newId = generateUnique6DigitId(usedIds);
+            const { error } = await supabase
+              .from('questions')
+              .update({ display_id: newId })
+              .eq('id', q.id);
+            if (error) throw error;
+            updatedMap.set(q.id, newId);
+          }
+
+          setQuestions((prev) =>
+            prev.map((q) => (updatedMap.has(q.id) ? { ...q, display_id: updatedMap.get(q.id)! } : q))
+          );
+          toast('success', 'IDs Standardized', `Updated ${updatedMap.size} questions to unique 6-digit IDs.`);
+        } catch (err: unknown) {
+          toast('error', 'Failed to fix IDs', err instanceof Error ? err.message : 'Unknown error');
+        } finally {
+          setFixingLegacyIds(false);
+        }
+      },
+    });
+  };
 
   const startEditing = (q: QuestionItem) => {
     setEditingQuestion(q);
@@ -143,6 +200,8 @@ export default function QuestionBankPage() {
       explanation: q.content?.explanation || '',
       pyq_year: q.content?.pyq_year ? String(q.content.pyq_year) : '',
       district_tag: q.content?.district_tag || '',
+      subject_tag: q.content?.subject_tag || '',
+      difficulty_level: normalizeDifficulty(q.content?.difficulty_level, 3),
     });
   };
 
@@ -221,6 +280,8 @@ export default function QuestionBankPage() {
         explanation: editForm.explanation.trim() || undefined,
         pyq_year: editForm.pyq_year ? parseInt(editForm.pyq_year, 10) : null,
         district_tag: editForm.district_tag.trim() || null,
+        subject_tag: editForm.subject_tag.trim() || null,
+        difficulty_level: editForm.difficulty_level,
       };
 
       const { error } = await supabase
@@ -395,7 +456,16 @@ ${explanationPart}`;
           </p>
         </div>
 
-        <div className="flex items-center gap-2 self-start sm:self-auto">
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          {legacyIdsCount > 0 && (
+            <button
+              onClick={handleFixLegacyIds}
+              disabled={fixingLegacyIds}
+              className="px-3 py-1.5 rounded-lg text-xs font-medium bg-amber-50 text-amber-900 border border-amber-300 hover:bg-amber-100 transition-colors disabled:opacity-50"
+            >
+              {fixingLegacyIds ? 'Fixing IDs...' : `Fix ${legacyIdsCount} long IDs`}
+            </button>
+          )}
           {duplicateClusters.length > 0 && (
             <button
               onClick={() => setShowDuplicatesOnly(!showDuplicatesOnly)}
@@ -488,8 +558,24 @@ ${explanationPart}`;
                         #{idx + 1}
                       </span>
                       {q.display_id && (
-                        <span className="text-xs font-mono font-medium px-2 py-0.5 bg-slate-100 text-slate-800 border border-slate-200 rounded">
+                        <span
+                          className={`text-xs font-mono font-medium px-2 py-0.5 border rounded ${
+                            isValid6DigitId(q.display_id)
+                              ? 'bg-slate-100 text-slate-800 border-slate-200'
+                              : 'bg-amber-50 text-amber-900 border-amber-300'
+                          }`}
+                        >
                           ID: {q.display_id}
+                        </span>
+                      )}
+                      {q.content?.subject_tag && (
+                        <span className="text-xs px-2 py-0.5 bg-slate-100 text-slate-700 rounded font-medium">
+                          {q.content.subject_tag}
+                        </span>
+                      )}
+                      {q.content?.difficulty_level && (
+                        <span className="text-xs px-2 py-0.5 bg-slate-100 text-slate-700 rounded font-mono">
+                          L{q.content.difficulty_level}
                         </span>
                       )}
                       {isDup && (
@@ -844,6 +930,48 @@ ${explanationPart}`;
                   placeholder="Explain why this answer is correct (shown to students in the app)..."
                   className="w-full px-3.5 py-2.5 border border-gray-300 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 text-gray-900"
                 />
+              </div>
+
+              {/* Subject & Difficulty */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-bold text-gray-700 uppercase tracking-wider mb-1.5">
+                    Subject Tag
+                  </label>
+                  <select
+                    value={editForm.subject_tag}
+                    onChange={(e) => setEditForm({ ...editForm, subject_tag: e.target.value })}
+                    className="w-full px-3.5 py-2 border border-gray-300 rounded-xl text-sm bg-white text-gray-900 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  >
+                    <option value="">Unspecified</option>
+                    {SUBJECT_ORDER.map((k) => (
+                      <option key={k} value={SUBJECT_CATALOG[k].marathiLabel}>
+                        {SUBJECT_CATALOG[k].marathiLabel}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-gray-700 uppercase tracking-wider mb-1.5">
+                    Difficulty Level (1–5)
+                  </label>
+                  <select
+                    value={editForm.difficulty_level}
+                    onChange={(e) =>
+                      setEditForm({
+                        ...editForm,
+                        difficulty_level: normalizeDifficulty(Number(e.target.value)),
+                      })
+                    }
+                    className="w-full px-3.5 py-2 border border-gray-300 rounded-xl text-sm bg-white text-gray-900 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  >
+                    {([1, 2, 3, 4, 5] as DifficultyLevel[]).map((lvl) => (
+                      <option key={lvl} value={lvl}>
+                        {DIFFICULTY_RUBRIC[lvl].code} • {DIFFICULTY_RUBRIC[lvl].label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
 
               {/* Metadata: PYQ Year & District */}
