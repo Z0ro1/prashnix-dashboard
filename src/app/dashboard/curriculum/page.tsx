@@ -147,6 +147,22 @@ function normalizeQuestionText(text: string): string {
     .trim();
 }
 
+// Helper: Extract human-readable error message from both native Error and Supabase PostgrestError objects
+function formatErrorMessage(err: unknown, fallback: string = 'An unknown error occurred'): string {
+  if (err instanceof Error && err.message) return err.message;
+  if (err && typeof err === 'object') {
+    const obj = err as { message?: unknown; details?: unknown; hint?: unknown; code?: unknown };
+    if (typeof obj.message === 'string' && obj.message.trim()) {
+      const parts = [obj.message.trim()];
+      if (typeof obj.details === 'string' && obj.details.trim()) {
+        parts.push(obj.details.trim());
+      }
+      return parts.join(' — ');
+    }
+  }
+  return fallback;
+}
+
 export default function CurriculumBuilderPage() {
   const { toast, confirm, alert: customAlert } = useFeedback();
   const [units, setUnits] = useState<Unit[]>([]);
@@ -325,7 +341,7 @@ export default function CurriculumBuilderPage() {
       setSelection({ type: selection.type, item: editForm });
       toast('success', 'Updated Successfully', `${selection.type.toUpperCase()} settings have been saved.`);
     } catch (err: unknown) {
-      toast('error', 'Update Failed', err instanceof Error ? err.message : 'Unknown error');
+      toast('error', 'Update Failed', formatErrorMessage(err, 'Unknown error'));
     } finally {
       setActionLoading(false);
     }
@@ -346,7 +362,7 @@ export default function CurriculumBuilderPage() {
           await fetchData();
           toast('success', 'Deleted Successfully', `${table.slice(0, -1)} has been deleted.`);
         } catch (err: unknown) {
-          toast('error', 'Delete Failed', err instanceof Error ? err.message : 'Unknown error');
+          toast('error', 'Delete Failed', formatErrorMessage(err, 'Unknown error'));
         }
       },
     });
@@ -367,7 +383,7 @@ export default function CurriculumBuilderPage() {
           setAllQuestions((prev) => prev.filter((q) => q.id !== id));
           toast('success', 'Question Deleted', 'The question was removed from this lesson.');
         } catch (err: unknown) {
-          toast('error', 'Delete Failed', err instanceof Error ? err.message : 'Unknown error');
+          toast('error', 'Delete Failed', formatErrorMessage(err, 'Unknown error'));
         }
       },
     });
@@ -746,7 +762,7 @@ export default function CurriculumBuilderPage() {
           await fetchData();
           toast('success', 'Node Rebalanced!', `Distributed ${qData.length} questions into ${targetCount} lessons.`);
         } catch (err: unknown) {
-          toast('error', 'Rebalance Failed', err instanceof Error ? err.message : 'Unknown error');
+          toast('error', 'Rebalance Failed', formatErrorMessage(err, 'Unknown error'));
         } finally {
           setActionLoading(false);
         }
@@ -847,7 +863,7 @@ export default function CurriculumBuilderPage() {
             `Successfully rebalanced ${updatedNodesCount} nodes into ${targetCount} lessons each.`
           );
         } catch (err: unknown) {
-          toast('error', 'Rebalance Failed', err instanceof Error ? err.message : 'Unknown error');
+          toast('error', 'Rebalance Failed', formatErrorMessage(err, 'Unknown error'));
         } finally {
           setActionLoading(false);
         }
@@ -996,7 +1012,7 @@ Do you want to proceed?`,
             `Split ${nodeLessons.length} lessons into ${newNodesNeeded + 1} nodes of 5 lessons each across units.`
           );
         } catch (err: unknown) {
-          toast('error', 'Cascade Failed', err instanceof Error ? err.message : 'Unknown error');
+          toast('error', 'Cascade Failed', formatErrorMessage(err, 'Unknown error'));
         } finally {
           setActionLoading(false);
         }
@@ -1057,7 +1073,7 @@ Do you want to proceed?`,
         `Successfully moved ${lessonIds.length} lesson(s) to "${targetNode.title}".`
       );
     } catch (err: unknown) {
-      toast('error', 'Move Failed', err instanceof Error ? err.message : 'Unknown error');
+      toast('error', 'Move Failed', formatErrorMessage(err, 'Unknown error'));
     } finally {
       setActionLoading(false);
     }
@@ -1115,7 +1131,7 @@ Do you want to proceed?`,
       await fetchData();
       toast('success', 'Node Moved!', `Node moved to Unit "${targetUnit.title}".`);
     } catch (err: unknown) {
-      toast('error', 'Move Failed', err instanceof Error ? err.message : 'Unknown error');
+      toast('error', 'Move Failed', formatErrorMessage(err, 'Unknown error'));
     } finally {
       setActionLoading(false);
     }
@@ -1208,39 +1224,57 @@ Do you want to proceed?`,
     setActionLoading(true);
     try {
       if (activeModal === 'unit') {
-        const nextOrder =
-          units.length > 0 ? Math.max(...units.map((u) => u.order_index)) + 1 : 1;
+        let nextOrder =
+          units.length > 0 ? Math.max(...units.map((u) => u.order_index || 0)) + 1 : 1;
+        let unitDisplayId = nextOrder.toString().padStart(2, '0');
+        while (units.some((u) => u.display_id === unitDisplayId)) {
+          nextOrder += 1;
+          unitDisplayId = nextOrder.toString().padStart(2, '0');
+        }
         const { error } = await supabase.from('units').insert({
-          display_id: nextOrder.toString().padStart(2, '0'),
-          title: addForm.title,
-          theme_color: addForm.theme_color,
+          display_id: unitDisplayId,
+          title: addForm.title.trim(),
+          theme_color: addForm.theme_color || '#4f46e5',
           order_index: nextOrder,
         });
         if (error) throw error;
       } else if (activeModal === 'node' && selectedParentId) {
         const parentUnit = units.find((u) => u.id === selectedParentId);
+        if (!parentUnit) throw new Error('Parent unit not found.');
         const unitNodes = nodes.filter((n) => n.unit_id === selectedParentId);
-        const nextOrder =
-          unitNodes.length > 0 ? Math.max(...unitNodes.map((n) => n.order_index)) + 1 : 1;
+        let nextOrder =
+          unitNodes.length > 0 ? Math.max(...unitNodes.map((n) => n.order_index || 0)) + 1 : 1;
+        let nodeDisplayId = `${parentUnit.display_id}.${nextOrder}`;
+        while (nodes.some((n) => n.display_id === nodeDisplayId)) {
+          nextOrder += 1;
+          nodeDisplayId = `${parentUnit.display_id}.${nextOrder}`;
+        }
         const { error } = await supabase.from('nodes').insert({
           unit_id: selectedParentId,
-          display_id: `${parentUnit?.display_id}.${nextOrder}`,
-          title: addForm.title,
-          node_type: addForm.node_type,
-          animation_preset: addForm.animation_preset,
-          info_note: addForm.info_note,
+          display_id: nodeDisplayId,
+          title: addForm.title.trim(),
+          node_type: addForm.node_type || 'learning',
+          icon_name: addForm.node_type === 'milestone' ? 'trophy' : 'star',
+          animation_preset: addForm.animation_preset || 'heartbeat',
+          info_note: addForm.info_note || '',
           order_index: nextOrder,
         });
         if (error) throw error;
       } else if (activeModal === 'lesson' && selectedParentId) {
         const parentNode = nodes.find((n) => n.id === selectedParentId);
+        if (!parentNode) throw new Error('Parent node not found.');
         const nodeLessons = lessons.filter((l) => l.node_id === selectedParentId);
-        const nextOrder =
-          nodeLessons.length > 0 ? Math.max(...nodeLessons.map((l) => l.order_index)) + 1 : 1;
+        let nextOrder =
+          nodeLessons.length > 0 ? Math.max(...nodeLessons.map((l) => l.order_index || 0)) + 1 : 1;
+        let lessonDisplayId = `${parentNode.display_id}.${nextOrder}`;
+        while (lessons.some((l) => l.display_id === lessonDisplayId)) {
+          nextOrder += 1;
+          lessonDisplayId = `${parentNode.display_id}.${nextOrder}`;
+        }
         const { error } = await supabase.from('lessons').insert({
           node_id: selectedParentId,
-          display_id: `${parentNode?.display_id}.${nextOrder}`,
-          title: addForm.title,
+          display_id: lessonDisplayId,
+          title: addForm.title.trim(),
           order_index: nextOrder,
         });
         if (error) throw error;
@@ -1302,7 +1336,7 @@ Do you want to proceed?`,
       await fetchData();
       setActiveModal(null);
     } catch (err: unknown) {
-      setErrorMsg(err instanceof Error ? err.message : 'An unknown error occurred');
+      setErrorMsg(formatErrorMessage(err));
     } finally {
       setActionLoading(false);
     }
@@ -1592,7 +1626,7 @@ Do you want to proceed?`,
           setStagingTab(duplicateCount > 0 ? 'duplicates' : 'hierarchy');
           setShowStagingModal(true);
         } catch (err: unknown) {
-          toast('error', 'CSV Parse Error', err instanceof Error ? err.message : 'Unknown error');
+          toast('error', 'CSV Parse Error', formatErrorMessage(err, 'Unknown error'));
         } finally {
           setActionLoading(false);
           if (bulkFileInputRef.current) bulkFileInputRef.current.value = '';
