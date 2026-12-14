@@ -729,19 +729,22 @@ export default function PdfExtractorPage() {
       editedExplanation: q.explanation,
     }));
 
+    const resolvedStrategy =
+      routingStrategy === 'weekly_test' ? 'smart_difficulty' : routingStrategy;
     sessionStorage.setItem('prashnix_pending_staged_import', JSON.stringify(stagedRows));
     sessionStorage.setItem(
       'prashnix_pending_exam_title',
       detectedExamTitle || 'पोलीस भरती पायाभूत सराव'
     );
+    sessionStorage.setItem('prashnix_pending_routing_strategy', resolvedStrategy);
+    sessionStorage.setItem('prashnix_pending_manual_unit_title', manualUnitTitle.trim());
 
-    const uniqueUnits = new Set(stagedRows.map((r) => r.unitTitle)).size;
-    const uniqueNodes = new Set(stagedRows.map((r) => `${r.unitTitle}:::${r.nodeTitle}`)).size;
+    const uniqueSubjects = new Set(stagedRows.map((r) => r.subject)).size;
 
     toast(
       'success',
-      'Transferred to Curriculum Builder',
-      `Staged ${stagedRows.length} questions across ${uniqueUnits} Unit(s) and ${uniqueNodes} Subject Node(s), sorted Easy → Hard.`
+      'Ready for Curriculum Auto-Fit',
+      `Staged ${stagedRows.length} sorted questions across ${uniqueSubjects} Subject(s). Open review to auto-fill incomplete lessons first.`
     );
     router.push('/dashboard/curriculum');
   };
