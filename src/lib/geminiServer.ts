@@ -20,6 +20,22 @@ export const DEFAULT_GEMINI_MODELS = [
   'gemini-flash-lite-latest',
 ];
 
+export function buildThinkingConfigForModel(
+  modelName: string
+): Record<string, unknown> | undefined {
+  const m = (modelName || '').trim().toLowerCase();
+  if (m.includes('gemini-3')) {
+    return { thinkingLevel: 'LOW' };
+  }
+  if (m.includes('2.5-pro')) {
+    return { thinkingBudget: 1024 };
+  }
+  if (m.includes('2.5-flash') || m === 'gemini-flash-latest') {
+    return { thinkingBudget: 512 };
+  }
+  return undefined;
+}
+
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export function parseAiJson(text: string): unknown {
@@ -131,6 +147,8 @@ export async function callGeminiGenerate({
   pdfBase64,
   responseSchema,
   temperature = 0.1,
+  perAttemptTimeoutMs = 80_000,
+  totalBudgetMs = 150_000,
 }: {
   apiKey: string;
   requestedModel?: string;
@@ -138,6 +156,8 @@ export async function callGeminiGenerate({
   pdfBase64?: string;
   responseSchema?: Record<string, unknown>;
   temperature?: number;
+  perAttemptTimeoutMs?: number;
+  totalBudgetMs?: number;
 }): Promise<GeminiExecutionResult> {
   const models = Array.from(
     new Set([requestedModel?.trim() || 'gemini-3-flash-preview', ...DEFAULT_GEMINI_MODELS].filter(Boolean))
@@ -154,16 +174,24 @@ export async function callGeminiGenerate({
   }
   parts.push({ text: promptText });
 
+  const deadlineAt = Date.now() + totalBudgetMs;
   let lastErr = '';
   let hitRateLimit = false;
+  let timedOut = false;
   let retryAfterSeconds: number | undefined;
 
   for (const modelName of models) {
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs < 10_000) {
+      timedOut = true;
+      break;
+    }
+
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
       modelName
     )}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
-    const attemptRequest = async (useSchema: boolean): Promise<Response> => {
+    const attemptRequest = async (useSchema: boolean, useThinking: boolean): Promise<Response> => {
       const generationConfig: Record<string, unknown> = {
         response_mime_type: 'application/json',
         temperature,
@@ -172,29 +200,53 @@ export async function callGeminiGenerate({
       if (useSchema && responseSchema) {
         generationConfig.response_schema = responseSchema;
       }
-      return fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts }],
-          generationConfig,
-        }),
-      });
+      if (useThinking) {
+        const tc = buildThinkingConfigForModel(modelName);
+        if (tc) generationConfig.thinkingConfig = tc;
+      }
+
+      const timeoutMs = Math.max(8_000, Math.min(perAttemptTimeoutMs, deadlineAt - Date.now()));
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        return await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ parts }],
+            generationConfig,
+          }),
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
     };
 
     try {
-      let res = await attemptRequest(Boolean(responseSchema));
+      let useSchema = Boolean(responseSchema);
+      let useThinking = Boolean(buildThinkingConfigForModel(modelName));
+      let res = await attemptRequest(useSchema, useThinking);
 
       // Retry once with short backoff if 429 rate limited
       if (res.status === 429) {
         hitRateLimit = true;
         const retryHeader = res.headers.get('retry-after');
-        const waitSec = retryHeader ? Math.min(10, Math.max(1, parseInt(retryHeader, 10) || 2)) : 3;
+        const waitSec = retryHeader ? Math.min(8, Math.max(1, parseInt(retryHeader, 10) || 2)) : 3;
         retryAfterSeconds = waitSec;
-        await sleep(waitSec * 1000);
-        res = await attemptRequest(Boolean(responseSchema));
-      } else if (res.status === 400 && responseSchema) {
-        res = await attemptRequest(false);
+        if (deadlineAt - Date.now() > waitSec * 1000 + 12_000) {
+          await sleep(waitSec * 1000);
+          res = await attemptRequest(useSchema, useThinking);
+        }
+      } else if (res.status === 400 && (useThinking || useSchema)) {
+        if (useThinking) {
+          useThinking = false;
+          res = await attemptRequest(useSchema, false);
+        }
+        if (res.status === 400 && useSchema) {
+          useSchema = false;
+          res = await attemptRequest(false, false);
+        }
       }
 
       if (res.ok) {
@@ -226,6 +278,14 @@ export async function callGeminiGenerate({
         lastErr = errText;
       }
     } catch (err: unknown) {
+      const isAbort =
+        err instanceof Error && (err.name === 'AbortError' || err.message.toLowerCase().includes('abort'));
+      if (isAbort) {
+        timedOut = true;
+        lastErr = `Model "${modelName}" timed out on dense PDF slice.`;
+        // If requested model already spent the timeout budget, return fast so client can auto-split into 1-page slices
+        break;
+      }
       lastErr = err instanceof Error ? err.message : 'Network error calling Gemini API';
     }
   }
@@ -234,7 +294,9 @@ export async function callGeminiGenerate({
     statusCode?: number;
     retryAfterSeconds?: number;
   };
-  if (hitRateLimit) {
+  if (timedOut) {
+    err.statusCode = 504;
+  } else if (hitRateLimit) {
     err.statusCode = 429;
     err.retryAfterSeconds = retryAfterSeconds;
   }

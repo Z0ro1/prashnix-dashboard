@@ -44,11 +44,14 @@ import {
 } from '@/lib/curriculumAi';
 import { generateUnique6DigitId, isValid6DigitId } from '@/lib/idUtils';
 import {
+  ClientPdfChunk,
+  isTimeoutOrHeavyError,
   MAX_VERCEL_CHUNK_BYTES,
   PipelineOutcome,
   resolvePipelineSummary,
   safeParseJsonResponse,
   slicePdfIntoAdaptiveChunks,
+  splitChunkInHalf,
   StepStatus,
 } from '@/lib/pdfClientChunker';
 import { fetchExistingQuestionDisplayIds } from '@/lib/supabaseDisplayIds';
@@ -361,7 +364,8 @@ export default function PdfExtractorPage() {
           setStepStates((prev) => ({ ...prev, 1: 'done', 2: 'running' }));
           setProcessingStatus(`Analyzing pages & splitting "${file.name}" under Vercel 4.5 MB cap...`);
 
-          const targetPages = extractionDepth === 'weekly_test_100' && file.size <= MAX_VERCEL_CHUNK_BYTES ? 20 : 4;
+          const targetPages =
+            extractionDepth === 'weekly_test_100' && file.size <= MAX_VERCEL_CHUNK_BYTES ? 20 : 2;
           sliceResult = await slicePdfIntoAdaptiveChunks(fileBytes, {
             targetPagesPerChunk: targetPages,
             maxChunkBytes: MAX_VERCEL_CHUNK_BYTES,
@@ -407,15 +411,18 @@ export default function PdfExtractorPage() {
         const useWeeklyDualBatch =
           extractionDepth === 'weekly_test_100' && chunks.length === 1 && chunks[0].byteLength <= MAX_VERCEL_CHUNK_BYTES;
 
-        for (let c = 0; c < chunks.length; c++) {
-          const chunk = chunks[c];
-          const chunkLabel = `Pages ${chunk.startPage}-${chunk.endPage} (${c + 1}/${chunks.length}, ${(
-            chunk.byteLength /
-            (1024 * 1024)
-          ).toFixed(2)} MB)`;
+        const chunkQueue: ClientPdfChunk[] = [...chunks];
+        let processedForFile = 0;
+
+        while (chunkQueue.length > 0) {
+          const chunk = chunkQueue.shift()!;
+          const estimatedTotalForFile = processedForFile + chunkQueue.length + 1;
+          const chunkLabel = `Pages ${chunk.startPage}-${chunk.endPage} (${
+            processedForFile + 1
+          }/${estimatedTotalForFile}, ${(chunk.byteLength / (1024 * 1024)).toFixed(2)} MB)`;
 
           const fileShare = 1 / pdfFiles.length;
-          const chunkFraction = (c + 0.3) / chunks.length;
+          const chunkFraction = (processedForFile + 0.3) / Math.max(1, estimatedTotalForFile);
           const prog = Math.min(92, Math.round((i * fileShare + chunkFraction * fileShare) * 84 + 8));
           setProgressPercent(prog);
           setProcessingStatus(
@@ -436,8 +443,33 @@ export default function PdfExtractorPage() {
           chunkForm.append('excludeDisplayIds', Array.from(usedDisplayIds).slice(0, 500).join(','));
           if (customApiKey.trim()) chunkForm.append('apiKey', customApiKey.trim());
 
+          const attemptSplitAndRequeue = async (reasonMsg: string): Promise<boolean> => {
+            if (chunk.endPage <= chunk.startPage) return false;
+            try {
+              const halves = await splitChunkInHalf(chunk);
+              if (!halves) return false;
+              const [firstHalf, secondHalf] = halves;
+              chunkQueue.unshift(firstHalf, secondHalf);
+              totalPlannedChunks += 1;
+              addPipelineLog(
+                `[${chunkLabel}] Slow/heavy slice (${reasonMsg}) → auto-splitting into ${firstHalf.startPage}-${firstHalf.endPage} & ${secondHalf.startPage}-${secondHalf.endPage}.`,
+                'warn'
+              );
+              return true;
+            } catch {
+              return false;
+            }
+          };
+
+          const controller = new AbortController();
+          const clientTimeout = setTimeout(() => controller.abort(), 165_000);
+
           try {
-            const res = await fetch('/api/ai/extract-pdf', { method: 'POST', body: chunkForm });
+            const res = await fetch('/api/ai/extract-pdf', {
+              method: 'POST',
+              body: chunkForm,
+              signal: controller.signal,
+            });
             const parsedRes = await safeParseJsonResponse<{
               error?: string;
               examTitle?: string;
@@ -456,7 +488,14 @@ export default function PdfExtractorPage() {
             }
 
             if (!parsedRes.ok || !parsedRes.data) {
+              if (
+                isTimeoutOrHeavyError(parsedRes.status, parsedRes.errorMessage) &&
+                (await attemptSplitAndRequeue(`HTTP ${parsedRes.status}`))
+              ) {
+                continue;
+              }
               failedChunks++;
+              processedForFile++;
               addPipelineLog(
                 `[${chunkLabel}] Failed: ${parsedRes.errorMessage || 'Server error'}`,
                 'error'
@@ -465,6 +504,7 @@ export default function PdfExtractorPage() {
             }
 
             succeededChunks++;
+            processedForFile++;
             const data = parsedRes.data;
 
             if (data.examTitle && !detectedTitle) {
@@ -500,7 +540,7 @@ export default function PdfExtractorPage() {
 
             const completedProg = Math.min(
               95,
-              Math.round((i * fileShare + ((c + 1) / chunks.length) * fileShare) * 84 + 8)
+              Math.round((i * fileShare + (processedForFile / Math.max(1, estimatedTotalForFile)) * fileShare) * 84 + 8)
             );
             setProgressPercent(completedProg);
 
@@ -511,11 +551,22 @@ export default function PdfExtractorPage() {
               'success'
             );
           } catch (chunkErr: unknown) {
+            const errMsg =
+              chunkErr instanceof Error ? chunkErr.message : 'Request failed';
+            const isAbort =
+              chunkErr instanceof Error &&
+              (chunkErr.name === 'AbortError' || errMsg.toLowerCase().includes('abort'));
+            if ((isAbort || isTimeoutOrHeavyError(0, errMsg)) && (await attemptSplitAndRequeue('timeout'))) {
+              continue;
+            }
             failedChunks++;
+            processedForFile++;
             addPipelineLog(
-              `[${chunkLabel}] Error: ${chunkErr instanceof Error ? chunkErr.message : 'Request failed'}`,
+              `[${chunkLabel}] Error: ${isAbort ? 'Timed out waiting for AI response' : errMsg}`,
               'error'
             );
+          } finally {
+            clearTimeout(clientTimeout);
           }
         }
       }
@@ -1309,7 +1360,7 @@ export default function PdfExtractorPage() {
             {(
               [
                 { id: 1, title: '1. Ingest PDF', desc: 'Read in browser' },
-                { id: 2, title: '2. Slice chunks', desc: '≤ 3.2 MB batches' },
+                { id: 2, title: '2. Slice chunks', desc: '2p/batch ≤ 3.2 MB' },
                 { id: 3, title: '3. Extract MCQs', desc: 'Gemini OCR' },
                 { id: 4, title: '4. Subject split', desc: '4 core pillars' },
                 { id: 5, title: '5. Easy → Hard', desc: 'Levels 1–5 + IDs' },

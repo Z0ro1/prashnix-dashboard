@@ -88,6 +88,67 @@ export async function slicePdfIntoAdaptiveChunks(
 }
 
 /**
+ * Splits a multi-page ClientPdfChunk cleanly into two equal halves in browser memory
+ * so dense Maths/Reasoning batches that approach serverless timeouts retry automatically as smaller page ranges.
+ */
+export async function splitChunkInHalf(
+  chunk: ClientPdfChunk
+): Promise<[ClientPdfChunk, ClientPdfChunk] | null> {
+  const pageSpan = chunk.endPage - chunk.startPage + 1;
+  if (pageSpan <= 1) return null;
+
+  const doc = await PDFDocument.load(chunk.bytes, { ignoreEncryption: true });
+  const actualPages = doc.getPageCount();
+  if (actualPages <= 1) return null;
+
+  const mid = Math.ceil(actualPages / 2);
+
+  const buildHalf = async (fromIdx0: number, toIdx0Exclusive: number): Promise<Uint8Array> => {
+    const out = await PDFDocument.create();
+    const indices: number[] = [];
+    for (let i = fromIdx0; i < toIdx0Exclusive; i++) {
+      indices.push(i);
+    }
+    const copied = await out.copyPages(doc, indices);
+    copied.forEach((p) => out.addPage(p));
+    return out.save();
+  };
+
+  const [bytesFirst, bytesSecond] = await Promise.all([
+    buildHalf(0, mid),
+    buildHalf(mid, actualPages),
+  ]);
+
+  return [
+    {
+      startPage: chunk.startPage,
+      endPage: chunk.startPage + mid - 1,
+      totalPages: chunk.totalPages,
+      byteLength: bytesFirst.byteLength,
+      bytes: bytesFirst,
+    },
+    {
+      startPage: chunk.startPage + mid,
+      endPage: chunk.endPage,
+      totalPages: chunk.totalPages,
+      byteLength: bytesSecond.byteLength,
+      bytes: bytesSecond,
+    },
+  ];
+}
+
+export function isTimeoutOrHeavyError(status: number, errorMessage?: string): boolean {
+  if (status === 504 || status === 502 || status === 408) return true;
+  const msg = (errorMessage || '').toLowerCase();
+  return (
+    msg.includes('function_invocation_timeout') ||
+    msg.includes('timed out') ||
+    msg.includes('timeout') ||
+    msg.includes('abort')
+  );
+}
+
+/**
  * Reads an HTTP fetch Response safely even when Vercel/CDN returns non-JSON text/HTML (like HTTP 413/502/504).
  */
 export async function safeParseJsonResponse<T = Record<string, unknown>>(

@@ -504,3 +504,53 @@ test('planDeterministicCurriculumRepair packs smeared 2/2/2/2/1 and 23/23/23/23/
   assert.equal(countByLesson.get('la_1'), 9);
   assert.equal(countByLesson.get('la_2') || 0, 0);
 });
+
+test('buildThinkingConfigForModel caps thinking latency safely across Gemini models', () => {
+  assert.deepEqual(geminiServer.buildThinkingConfigForModel('gemini-3-flash-preview'), {
+    thinkingLevel: 'LOW',
+  });
+  assert.deepEqual(geminiServer.buildThinkingConfigForModel('gemini-2.5-flash'), {
+    thinkingBudget: 512,
+  });
+  assert.deepEqual(geminiServer.buildThinkingConfigForModel('gemini-2.5-pro'), {
+    thinkingBudget: 1024,
+  });
+  assert.equal(geminiServer.buildThinkingConfigForModel('gemini-flash-lite-latest'), undefined);
+});
+
+test('splitChunkInHalf recursively divides timed-out PDF batches down to single pages', async () => {
+  const doc = await PDFDocument.create();
+  for (let i = 0; i < 4; i++) doc.addPage([200, 200]);
+  const bytes4 = await doc.save();
+
+  const initial = {
+    startPage: 5,
+    endPage: 8,
+    totalPages: 64,
+    byteLength: bytes4.byteLength,
+    bytes: bytes4,
+  };
+
+  const halves = await pdfClientChunker.splitChunkInHalf(initial);
+  assert.ok(halves);
+  assert.equal(halves[0].startPage, 5);
+  assert.equal(halves[0].endPage, 6);
+  assert.equal(halves[1].startPage, 7);
+  assert.equal(halves[1].endPage, 8);
+
+  const quarters = await pdfClientChunker.splitChunkInHalf(halves[0]);
+  assert.ok(quarters);
+  assert.equal(quarters[0].startPage, 5);
+  assert.equal(quarters[0].endPage, 5);
+  assert.equal(quarters[1].startPage, 6);
+  assert.equal(quarters[1].endPage, 6);
+
+  const single = await pdfClientChunker.splitChunkInHalf(quarters[0]);
+  assert.equal(single, null);
+
+  assert.equal(
+    pdfClientChunker.isTimeoutOrHeavyError(504, 'An error occurred FUNCTION_INVOCATION_TIMEOUT'),
+    true
+  );
+  assert.equal(pdfClientChunker.isTimeoutOrHeavyError(429, 'Quota exceeded'), false);
+});
