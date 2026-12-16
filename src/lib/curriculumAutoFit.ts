@@ -30,6 +30,7 @@ export interface DbUnitRecord {
   title: string;
   theme_color: string;
   order_index: number;
+  is_locked?: boolean | null;
 }
 
 export interface DbNodeRecord {
@@ -42,6 +43,7 @@ export interface DbNodeRecord {
   animation_preset?: string | null;
   info_note?: string | null;
   order_index: number;
+  is_locked?: boolean | null;
 }
 
 export interface DbLessonRecord {
@@ -273,6 +275,8 @@ export interface CurriculumHealthAudit {
     excess: number;
   }[];
   fragmentedSubjectNodes: number;
+  lockedUnitsCount: number;
+  lockedNodesCount: number;
   nodeAudits: Record<string, NodeCompletionSummary>;
   isHealthy: boolean;
 }
@@ -316,7 +320,13 @@ export interface RepairCurriculumPlan {
     completeNodesAfter: number;
     incompleteNodesAfter: number;
     promotedNodesCount: number;
+    preservedLockedOrCompleteNodesCount: number;
+    blockedByLock?: boolean;
   };
+}
+
+export function isRecordLocked(flag?: boolean | null): boolean {
+  return Boolean(flag);
 }
 
 export function isSpecialCurriculumNode(nodeType?: string | null): boolean {
@@ -676,6 +686,8 @@ export function auditCurriculumHealth(
   let fragmentedSubjectNodes = 0;
   let packableCompleteNodesCount = 0;
   let emptyOverflowUnitsCount = 0;
+  let lockedUnitsCount = 0;
+  let lockedNodesCount = 0;
 
   const sortedUnits = [...snapshot.units].sort(
     (a, b) => (a.order_index || 0) - (b.order_index || 0)
@@ -691,21 +703,28 @@ export function auditCurriculumHealth(
   >();
 
   for (const u of sortedUnits) {
+    const unitLocked = isRecordLocked(u.is_locked);
+    if (unitLocked) lockedUnitsCount += 1;
+
     const unitNodes = snapshot.nodes
       .filter((n) => n.unit_id === u.id)
       .sort((a, b) => (a.order_index || 0) - (b.order_index || 0));
-    if (unitNodes.length > nTarget) {
+    if (!unitLocked && unitNodes.length > nTarget) {
       overNodeUnits.push({ unitId: u.id, title: u.title, nodeCount: unitNodes.length });
     }
     const unitQs: DbQuestionRecord[] = [];
-    let seenIncompleteInUnit = false;
-    const incompleteInUnit: { node: DbNodeRecord; summary: NodeCompletionSummary }[] = [];
+    let seenUnlockedIncompleteInUnit = false;
+    const unlockedIncompleteInUnit: { node: DbNodeRecord; summary: NodeCompletionSummary }[] = [];
 
     for (const n of unitNodes) {
+      const explicitNodeLocked = isRecordLocked(n.is_locked);
+      if (explicitNodeLocked) lockedNodesCount += 1;
+      const nodeLocked = unitLocked || explicitNodeLocked;
+
       const nodeLessons = snapshot.lessons
         .filter((l) => l.node_id === n.id)
         .sort((a, b) => (a.order_index || 0) - (b.order_index || 0));
-      if (nodeLessons.length > lTarget) {
+      if (!nodeLocked && nodeLessons.length > lTarget) {
         overLessonNodes.push({ nodeId: n.id, title: n.title, lessonCount: nodeLessons.length });
       }
       const nodeQs = nodeLessons.flatMap((l) => questionsByLesson.get(l.id) || []);
@@ -716,19 +735,25 @@ export function auditCurriculumHealth(
 
       if (summary.status === 'complete') {
         completeNodesCount += 1;
-        if (seenIncompleteInUnit) {
+        if (!nodeLocked && seenUnlockedIncompleteInUnit) {
           misorderedNodesCount += 1;
         }
       } else if (summary.status === 'incomplete') {
         incompleteNodesCount += 1;
-        seenIncompleteInUnit = true;
-        incompleteInUnit.push({ node: n, summary });
+        if (!nodeLocked) {
+          seenUnlockedIncompleteInUnit = true;
+          unlockedIncompleteInUnit.push({ node: n, summary });
+        }
       }
 
-      if (summary.needsStatusSync) {
+      if (!nodeLocked && summary.needsStatusSync) {
         nodesNeedingStatusSync += 1;
       }
-      if (summary.hasSlotCollision || summary.slots.some((s) => s.foreignSubjectCount > 0)) {
+      if (
+        !nodeLocked &&
+        summary.status !== 'complete' &&
+        (summary.hasSlotCollision || summary.slots.some((s) => s.foreignSubjectCount > 0))
+      ) {
         mixedSubjectLegacyLessons += 1;
       }
     }
@@ -737,15 +762,17 @@ export function auditCurriculumHealth(
     unitTierMap.set(u.id, inferredTier);
     const tierKey = inferredTier === 'custom' ? `custom:${u.id}` : inferredTier;
 
-    const unitMetaArr = tierUnitsMetaMap.get(tierKey) || [];
-    unitMetaArr.push({ unit: u, nodeCount: unitNodes.length });
-    tierUnitsMetaMap.set(tierKey, unitMetaArr);
+    if (!unitLocked) {
+      const unitMetaArr = tierUnitsMetaMap.get(tierKey) || [];
+      unitMetaArr.push({ unit: u, nodeCount: unitNodes.length });
+      tierUnitsMetaMap.set(tierKey, unitMetaArr);
 
-    const incArr = tierIncompleteNodesMap.get(tierKey) || [];
-    for (const item of incompleteInUnit) {
-      incArr.push({ ...item, unit: u });
+      const incArr = tierIncompleteNodesMap.get(tierKey) || [];
+      for (const item of unlockedIncompleteInUnit) {
+        incArr.push({ ...item, unit: u });
+      }
+      tierIncompleteNodesMap.set(tierKey, incArr);
     }
-    tierIncompleteNodesMap.set(tierKey, incArr);
   }
 
   // Detect real consolidatable subject gaps or unpackable Complete nodes per Tier
@@ -820,9 +847,14 @@ export function auditCurriculumHealth(
   for (const lesson of snapshot.lessons) {
     const node = nodeMap.get(lesson.node_id);
     const unit = node ? unitMap.get(node.unit_id) : undefined;
+    const isLockedScope = isRecordLocked(unit?.is_locked) || isRecordLocked(node?.is_locked);
     const lQs = questionsByLesson.get(lesson.id) || [];
     const count = lQs.length;
     totalAssignedQuestions += count;
+
+    if (isLockedScope) {
+      continue;
+    }
 
     if (count === 0) {
       emptyLessonsCount++;
@@ -886,6 +918,8 @@ export function auditCurriculumHealth(
     emptyLessonsCount,
     overfilledLessons,
     fragmentedSubjectNodes,
+    lockedUnitsCount,
+    lockedNodesCount,
     nodeAudits,
     isHealthy,
   };
@@ -970,6 +1004,7 @@ export function planIncrementalCurriculumFit(
     orderIndex: number;
     initialOrderIndex: number;
     isSpecial: boolean;
+    isLocked: boolean;
     initialComplete: boolean;
     lessons: SimLesson[];
     isNew: boolean;
@@ -983,6 +1018,7 @@ export function planIncrementalCurriculumFit(
     themeColor: string;
     orderIndex: number;
     tier: CurriculumTier;
+    isLocked: boolean;
     nodes: SimNode[];
     isNew: boolean;
   }
@@ -1047,6 +1083,7 @@ export function planIncrementalCurriculumFit(
           orderIndex: n.order_index || 1,
           initialOrderIndex: n.order_index || 1,
           isSpecial,
+          isLocked: isRecordLocked(u.is_locked) || isRecordLocked(n.is_locked),
           initialComplete: completion.status === 'complete',
           lessons: simLessons,
           isNew: false,
@@ -1061,6 +1098,7 @@ export function planIncrementalCurriculumFit(
         themeColor: u.theme_color,
         orderIndex: u.order_index || 1,
         tier: inferUnitTier(u, unitAllQs),
+        isLocked: isRecordLocked(u.is_locked),
         nodes: builtNodes,
         isNew: false,
       };
@@ -1250,6 +1288,7 @@ export function planIncrementalCurriculumFit(
       themeColor: tier === 'custom' ? '#4f46e5' : DIFFICULTY_RUBRIC[tier === 'beginner' ? 1 : tier === 'standard' ? 3 : 4].unitTitle.includes('Unit') ? '#58CC02' : '#4f46e5',
       orderIndex: newOrderIndex,
       tier,
+      isLocked: false,
       nodes: [],
       isNew: true,
     };
@@ -1423,14 +1462,14 @@ export function planIncrementalCurriculumFit(
       return createdLesson;
     };
 
-    // --- PHASE 1: Fill & Promote Existing Incomplete Nodes FIRST (closest to 125/125 goes first!) ---
-    const matchingUnits = simUnits.filter((u) =>
-      doesUnitBelongToBucket(u, bucket.targetUnitKey, bucket.tier)
+    // --- PHASE 1: Fill & Promote Existing Unlocked Incomplete Nodes FIRST (closest to 125/125 goes first!) ---
+    const matchingUnits = simUnits.filter(
+      (u) => !u.isLocked && doesUnitBelongToBucket(u, bucket.targetUnitKey, bucket.tier)
     );
     const incompleteCandidates: { unit: SimUnit; node: SimNode; totalQs: number }[] = [];
     for (const u of matchingUnits) {
       for (const n of u.nodes) {
-        if (n.isSpecial || evaluateSimNodeComplete(n)) continue;
+        if (n.isLocked || n.isSpecial || n.initialComplete || evaluateSimNodeComplete(n)) continue;
         const totalQs = n.lessons.reduce((sum, l) => sum + l.currentCount, 0);
         incompleteCandidates.push({ unit: u, node: n, totalQs });
       }
@@ -1574,7 +1613,10 @@ export function planIncrementalCurriculumFit(
         SUBJECT_ORDER.every((s) => remainingOf(s) >= qPerLesson + mixedQuotas[s]);
 
       let targetUnit = simUnits.find(
-        (u) => doesUnitBelongToBucket(u, bucket.targetUnitKey, bucket.tier) && u.nodes.length < nodesPerUnit
+        (u) =>
+          !u.isLocked &&
+          doesUnitBelongToBucket(u, bucket.targetUnitKey, bucket.tier) &&
+          u.nodes.length < nodesPerUnit
       );
       if (!targetUnit) {
         targetUnit = insertNewUnitForBucket(bucket.targetUnitKey, bucket.tier);
@@ -1610,6 +1652,7 @@ export function planIncrementalCurriculumFit(
         orderIndex: nextNodeOrder,
         initialOrderIndex: nextNodeOrder,
         isSpecial: false,
+        isLocked: false,
         initialComplete: willFormComplete,
         lessons: [],
         isNew: true,
@@ -1711,12 +1754,12 @@ export function planIncrementalCurriculumFit(
     }
   }
 
-  // --- PHASE 3: Auto-Promote & Order Complete Nodes BEFORE Incomplete Nodes Inside Touched Units ---
+  // --- PHASE 3: Auto-Promote & Order Complete Nodes BEFORE Incomplete Nodes Inside Touched Unlocked Units ---
   for (const unit of simUnits) {
-    if (!touchedUnitIds.has(unit.id)) continue;
+    if (unit.isLocked || !touchedUnitIds.has(unit.id)) continue;
 
     for (const node of unit.nodes) {
-      if (node.isSpecial) continue;
+      if (node.isSpecial || node.isLocked) continue;
       const nowComplete = evaluateSimNodeComplete(node);
       const desiredType = nowComplete ? 'complete' : 'incomplete';
       node.nodeType = desiredType;
@@ -1740,14 +1783,24 @@ export function planIncrementalCurriculumFit(
       }
     }
 
-    // Reorder: Complete -> Incomplete -> Special Milestone/Reward
-    const completeGroup = unit.nodes.filter((n) => !n.isSpecial && n.nodeType === 'complete');
-    const incompleteGroup = unit.nodes.filter((n) => !n.isSpecial && n.nodeType !== 'complete');
-    const specialGroup = unit.nodes.filter((n) => n.isSpecial);
+    // Reorder unlocked nodes around any explicitly locked pinned positions:
+    // Complete -> Incomplete -> Special Milestone/Reward
+    const lockedSlotNumbers = new Set(
+      unit.nodes.filter((n) => n.isLocked).map((n) => n.orderIndex)
+    );
+    const unlockedNodes = unit.nodes.filter((n) => !n.isLocked);
+    const completeGroup = unlockedNodes.filter((n) => !n.isSpecial && n.nodeType === 'complete');
+    const incompleteGroup = unlockedNodes.filter((n) => !n.isSpecial && n.nodeType !== 'complete');
+    const specialGroup = unlockedNodes.filter((n) => n.isSpecial);
     const reordered = [...completeGroup, ...incompleteGroup, ...specialGroup];
 
-    reordered.forEach((node, idx) => {
-      const targetOrder = idx + 1;
+    let nextOpenOrder = 1;
+    for (const node of reordered) {
+      while (lockedSlotNumbers.has(nextOpenOrder)) {
+        nextOpenOrder += 1;
+      }
+      const targetOrder = nextOpenOrder;
+      nextOpenOrder += 1;
       node.orderIndex = targetOrder;
       if (node.isNew) {
         const entry = nodesToCreate.find((c) => c.tempNodeId === node.id);
@@ -1762,7 +1815,7 @@ export function planIncrementalCurriculumFit(
           orderIndex: targetOrder,
         });
       }
-    });
+    }
   }
 
   const unitsToShift = simUnits
@@ -1843,6 +1896,8 @@ export function planDeterministicCurriculumRepair(
   let completeNodesAfter = 0;
   let incompleteNodesAfter = 0;
   let promotedNodesCount = 0;
+  let preservedLockedOrCompleteNodesCount = 0;
+  let blockedByLock = false;
 
   const questionsByLesson = new Map<string, DbQuestionRecord[]>();
   for (const q of snapshot.questions) {
@@ -1990,31 +2045,58 @@ export function planDeterministicCurriculumRepair(
     return result;
   };
 
+  interface TargetRepairUnit {
+    id: string;
+    title: string;
+    displayId: string;
+    orderIndex: number;
+    tier: CurriculumTier;
+    specialNodesCount: number;
+    assignedLearningCount: number;
+    preservedUnlockedComplete?: DbNodeRecord[];
+    lockedNodes?: DbNodeRecord[];
+    unlockedSpecialNodes?: DbNodeRecord[];
+    newlyPlacedNodes?: {
+      id: string;
+      isNew: boolean;
+      nodeType: 'complete' | 'incomplete';
+      title: string;
+      orderIndex: number;
+    }[];
+  }
+
   const applyBuiltNodesIntoUnits = (
     builtSpecs: BuiltNodeSpec[],
     reusableNodesPool: {
       node: DbNodeRecord;
       existingLessons: DbLessonRecord[];
     }[],
-    targetUnits: {
-      id: string;
-      title: string;
-      displayId: string;
-      orderIndex: number;
-      tier: CurriculumTier;
-      specialNodesCount: number;
-      assignedLearningCount: number;
-    }[],
+    targetUnits: TargetRepairUnit[],
     tier: CurriculumTier,
     baseUnitTitle: string,
-    createOverflowUnit: () => (typeof targetUnits)[number],
+    createOverflowUnit: () => TargetRepairUnit,
     scopePlacement?: {
       primaryTitle: string;
       primaryOrderIndex: number;
       nextOverflowCheckpointStart: number;
-    }
+    },
+    preservedTitlesSet?: Set<string>
   ) => {
     let poolIdx = 0;
+    let nextCheckpointCandidate = 1;
+    const allocatedTitles = new Set<string>(preservedTitlesSet || []);
+
+    const allocateNextCheckpointTitle = (): string => {
+      while (true) {
+        const candidate = buildMultiSubjectNodeTitle(tier, nextCheckpointCandidate, baseUnitTitle);
+        nextCheckpointCandidate += 1;
+        const key = candidate.trim().toLowerCase();
+        if (!allocatedTitles.has(key)) {
+          allocatedTitles.add(key);
+          return candidate;
+        }
+      }
+    };
 
     for (let specIdx = 0; specIdx < builtSpecs.length; specIdx++) {
       const spec = builtSpecs[specIdx];
@@ -2030,7 +2112,7 @@ export function planDeterministicCurriculumRepair(
                 scopePlacement.nextOverflowCheckpointStart + specIdx - 1,
                 baseUnitTitle
               )
-          : buildMultiSubjectNodeTitle(tier, specIdx + 1, baseUnitTitle);
+          : allocateNextCheckpointTitle();
       let destUnit = targetUnits.find(
         (u) => u.assignedLearningCount + u.specialNodesCount < nodesPerUnit
       );
@@ -2097,6 +2179,15 @@ export function planDeterministicCurriculumRepair(
           tier: destUnit.tier,
         });
       }
+
+      if (!destUnit.newlyPlacedNodes) destUnit.newlyPlacedNodes = [];
+      destUnit.newlyPlacedNodes.push({
+        id: targetNodeId,
+        isNew: isNewNode,
+        nodeType: spec.nodeType,
+        title: nodeTitle,
+        orderIndex: desiredOrderInUnit,
+      });
 
       // Match spec lessons to existing lessons by matching slot order_index first to minimize churn
       const usedExistingLessonIds = new Set<string>();
@@ -2187,6 +2278,9 @@ export function planDeterministicCurriculumRepair(
     const targetNode = snapshot.nodes.find((n) => n.id === options.scopeNodeId);
     if (targetNode) {
       const parentUnit = snapshot.units.find((u) => u.id === targetNode.unit_id);
+      if (isRecordLocked(targetNode.is_locked) || isRecordLocked(parentUnit?.is_locked)) {
+        blockedByLock = true;
+      } else {
       const nodeLessons = snapshot.lessons
         .filter((l) => l.node_id === targetNode.id)
         .sort((a, b) => (a.order_index || 0) - (b.order_index || 0));
@@ -2231,7 +2325,7 @@ export function planDeterministicCurriculumRepair(
             ? targetNode.title
             : buildMultiSubjectNodeTitle(unitTier, targetIdxInUnit, parentUnit?.title || 'सराव');
 
-        const unitRef = {
+        const unitRef: TargetRepairUnit = {
           id: parentUnit?.id || targetNode.unit_id,
           title: parentUnit?.title || 'Unit',
           displayId: parentUnit?.display_id || '01',
@@ -2283,16 +2377,21 @@ export function planDeterministicCurriculumRepair(
           }
         );
 
-        // Keep Complete nodes ordered before Incomplete nodes (and overflow nodes before Specials) in parentUnit
+        // Keep Complete nodes ordered before Incomplete nodes (and overflow nodes before Specials) in parentUnit, preserving locked pinned positions
         if (parentUnit) {
           const updatedTarget = nodesToUpdate.find((u) => u.id === targetNode.id);
           const targetFinalType = updatedTarget?.nodeType || specs[0]?.nodeType || 'incomplete';
           const createdInParent = nodesToCreate.filter(
             (c) => !c.isNewUnit && c.unitId === parentUnit.id
           );
-          const unitItems = [
+          const lockedSlots = new Set(
+            siblingNodesInUnit
+              .filter((n) => isRecordLocked(n.is_locked))
+              .map((n) => n.order_index)
+          );
+          const unlockedItems = [
             ...siblingNodesInUnit
-              .filter((n) => n.unit_id === parentUnit.id)
+              .filter((n) => n.unit_id === parentUnit.id && !isRecordLocked(n.is_locked))
               .map((n) => {
                 const type =
                   n.id === targetNode.id
@@ -2318,16 +2417,21 @@ export function planDeterministicCurriculumRepair(
               currentOrder: c.orderIndex,
             })),
           ];
-          const compList = unitItems.filter((x) => !x.isSpec && x.type === 'complete');
-          const incList = unitItems.filter((x) => !x.isSpec && x.type !== 'complete');
-          const specList = unitItems.filter((x) => x.isSpec);
+          const compList = unlockedItems.filter((x) => !x.isSpec && x.type === 'complete');
+          const incList = unlockedItems.filter((x) => !x.isSpec && x.type !== 'complete');
+          const specList = unlockedItems.filter((x) => x.isSpec);
           const finalOrder = [...compList, ...incList, ...specList];
-          finalOrder.forEach((entry, idx) => {
-            const desiredOrder = idx + 1;
+          let openSlot = 1;
+          for (const entry of finalOrder) {
+            while (lockedSlots.has(openSlot)) {
+              openSlot += 1;
+            }
+            const desiredOrder = openSlot;
+            openSlot += 1;
             if (entry.isNew) {
               const createdPatch = nodesToCreate.find((c) => c.tempNodeId === entry.id);
               if (createdPatch) createdPatch.orderIndex = desiredOrder;
-              return;
+              continue;
             }
             const existingPatch = nodesToUpdate.find((p) => p.id === entry.id);
             if (existingPatch) {
@@ -2341,12 +2445,14 @@ export function planDeterministicCurriculumRepair(
                 orderIndex: desiredOrder,
               });
             }
-          });
+          }
         }
+      }
       }
     }
   } else {
     // --- Full Curriculum Audit & Multi-Subject Repack (per Tier Zone) ---
+    // Complete Nodes (5/5 x 25 Qs), Locked Nodes, and Locked Units stay 100% protected & untouched!
     const simUnits = [...snapshot.units]
       .sort((a, b) => (a.order_index || 0) - (b.order_index || 0))
       .map((u) => {
@@ -2367,6 +2473,7 @@ export function planDeterministicCurriculumRepair(
           orderIndex: u.order_index || 1,
           originalOrderIndex: u.order_index || 1,
           tier: inferUnitTier(u, unitQs),
+          isLocked: isRecordLocked(u.is_locked),
           isNew: false,
         };
       });
@@ -2386,42 +2493,84 @@ export function planDeterministicCurriculumRepair(
 
       const reusablePool: { node: DbNodeRecord; existingLessons: DbLessonRecord[] }[] = [];
       const tierAllQuestions: DbQuestionRecord[] = [];
-      const targetUnits = groupUnits.map((u) => {
+      const preservedTitlesSet = new Set<string>();
+      const unlockedTargetUnits: TargetRepairUnit[] = [];
+
+      for (const u of groupUnits) {
         const unitNodes = snapshot.nodes
           .filter((n) => n.unit_id === u.id)
           .sort((a, b) => (a.order_index || 0) - (b.order_index || 0));
-        let specialCount = 0;
+
+        const preservedUnlockedComplete: DbNodeRecord[] = [];
+        const lockedNodesInUnit: DbNodeRecord[] = [];
+        const unlockedSpecialNodes: DbNodeRecord[] = [];
+        let lockedSpecialCount = 0;
 
         for (const n of unitNodes) {
-          if (isSpecialCurriculumNode(n.node_type)) {
-            specialCount += 1;
-            continue;
-          }
           const nLessons = snapshot.lessons
             .filter((l) => l.node_id === n.id)
             .sort((a, b) => (a.order_index || 0) - (b.order_index || 0));
+          const summary = classifyNodeCompletion(n, nLessons, questionsByLesson, qPerLesson);
+          const isSpecial = summary.status === 'special';
+          const isExplicitLocked = u.isLocked || isRecordLocked(n.is_locked);
+          const isPreserved = isExplicitLocked || (!isSpecial && summary.status === 'complete');
+
+          if (isPreserved) {
+            preservedLockedOrCompleteNodesCount += 1;
+            preservedTitlesSet.add((n.title || '').trim().toLowerCase());
+            if (!isSpecial) {
+              if (summary.status === 'complete') completeNodesAfter += 1;
+              else incompleteNodesAfter += 1;
+              for (const l of nLessons) {
+                const lCnt = (questionsByLesson.get(l.id) || []).length;
+                if (lCnt >= qPerLesson) full25LessonsAfter += 1;
+                else if (lCnt > 0) partialLessonsAfter += 1;
+              }
+            }
+            if (isExplicitLocked) {
+              if (isSpecial) lockedSpecialCount += 1;
+              lockedNodesInUnit.push(n);
+            } else {
+              preservedUnlockedComplete.push(n);
+            }
+            continue;
+          }
+
+          if (isSpecial) {
+            unlockedSpecialNodes.push(n);
+            continue;
+          }
+
           const nQs = nLessons.flatMap((l) => questionsByLesson.get(l.id) || []);
           tierAllQuestions.push(...nQs);
           reusablePool.push({ node: n, existingLessons: nLessons });
         }
 
-        return {
-          id: u.id,
-          title: u.title,
-          displayId: u.displayId,
-          orderIndex: u.orderIndex,
-          tier: u.tier,
-          specialNodesCount: specialCount,
-          assignedLearningCount: 0,
-        };
-      });
+        if (!u.isLocked) {
+          unlockedTargetUnits.push({
+            id: u.id,
+            title: u.title,
+            displayId: u.displayId,
+            orderIndex: u.orderIndex,
+            tier: u.tier,
+            specialNodesCount: unlockedSpecialNodes.length + lockedSpecialCount,
+            assignedLearningCount:
+              preservedUnlockedComplete.length +
+              lockedNodesInUnit.filter((ln) => !isSpecialCurriculumNode(ln.node_type)).length,
+            preservedUnlockedComplete,
+            lockedNodes: lockedNodesInUnit,
+            unlockedSpecialNodes,
+            newlyPlacedNodes: [],
+          });
+        }
+      }
 
       const builtSpecs = buildMultiSubjectNodeSequence(tierAllQuestions, false);
 
       applyBuiltNodesIntoUnits(
         builtSpecs,
         reusablePool,
-        targetUnits,
+        unlockedTargetUnits,
         tier,
         baseTitle,
         () => {
@@ -2454,6 +2603,7 @@ export function planDeterministicCurriculumRepair(
             orderIndex: newOrder,
             originalOrderIndex: newOrder,
             tier,
+            isLocked: false,
             isNew: true,
           };
           simUnits.splice(insertIdx, 0, createdUnit);
@@ -2474,27 +2624,87 @@ export function planDeterministicCurriculumRepair(
             tier,
             specialNodesCount: 0,
             assignedLearningCount: 0,
+            preservedUnlockedComplete: [],
+            lockedNodes: [],
+            unlockedSpecialNodes: [],
+            newlyPlacedNodes: [],
           };
-        }
+        },
+        undefined,
+        preservedTitlesSet
       );
 
-      // Keep trailing special milestone nodes positioned right after learning nodes inside each unit,
-      // and reclaim empty overflow Units (`• भाग N` / `(Part N)`) left with 0 nodes after packing
-      for (const u of targetUnits) {
-        if (u.id.startsWith('repair_unit_')) continue;
-        const unitSpecials = snapshot.nodes
-          .filter((n) => n.unit_id === u.id && isSpecialCurriculumNode(n.node_type))
-          .sort((a, b) => (a.order_index || 0) - (b.order_index || 0));
+      // Reorder unlocked slots inside each unlocked Unit around any pinned locked slots:
+      // Preserved Complete -> New Complete -> New Incomplete -> Unlocked Special
+      // Also reclaim genuinely empty unlocked overflow Units (`• भाग N` / `(Part N)`).
+      for (const u of unlockedTargetUnits) {
+        const preservedComp = u.preservedUnlockedComplete || [];
+        const lockedInU = u.lockedNodes || [];
+        const specialInU = u.unlockedSpecialNodes || [];
+        const newlyInU = u.newlyPlacedNodes || [];
+
         if (
-          u.assignedLearningCount === 0 &&
-          unitSpecials.length === 0 &&
+          !u.id.startsWith('repair_unit_') &&
+          preservedComp.length === 0 &&
+          lockedInU.length === 0 &&
+          newlyInU.length === 0 &&
+          specialInU.length === 0 &&
           (u.title.includes('• भाग') || u.title.includes('(Part '))
         ) {
           unitIdsToDelete.push(u.id);
           continue;
         }
-        unitSpecials.forEach((sp, idx) => {
-          const desiredOrder = u.assignedLearningCount + idx + 1;
+
+        const lockedSlots = new Set(lockedInU.map((n) => n.order_index));
+        const newComplete = newlyInU.filter((n) => n.nodeType === 'complete');
+        const newIncomplete = newlyInU.filter((n) => n.nodeType !== 'complete');
+
+        let openSlot = 1;
+        const takeNextSlot = () => {
+          while (lockedSlots.has(openSlot)) openSlot += 1;
+          return openSlot++;
+        };
+
+        for (const pComp of preservedComp) {
+          const desiredOrder = takeNextSlot();
+          const curType = (pComp.node_type || '').trim().toLowerCase();
+          if (curType !== 'complete' || pComp.order_index !== desiredOrder) {
+            nodesToUpdate.push({
+              id: pComp.id,
+              unitId: pComp.unit_id,
+              title: pComp.title,
+              nodeType: 'complete',
+              orderIndex: desiredOrder,
+            });
+          }
+        }
+
+        for (const item of [...newComplete, ...newIncomplete]) {
+          const desiredOrder = takeNextSlot();
+          if (item.isNew) {
+            const c = nodesToCreate.find((x) => x.tempNodeId === item.id);
+            if (c) c.orderIndex = desiredOrder;
+          } else {
+            const upd = nodesToUpdate.find((x) => x.id === item.id);
+            if (upd) {
+              upd.orderIndex = desiredOrder;
+            } else {
+              const orig = snapshot.nodes.find((x) => x.id === item.id);
+              if (orig && orig.order_index !== desiredOrder) {
+                nodesToUpdate.push({
+                  id: orig.id,
+                  unitId: u.id,
+                  title: orig.title,
+                  nodeType: item.nodeType,
+                  orderIndex: desiredOrder,
+                });
+              }
+            }
+          }
+        }
+
+        for (const sp of specialInU) {
+          const desiredOrder = takeNextSlot();
           if (sp.order_index !== desiredOrder) {
             nodesToUpdate.push({
               id: sp.id,
@@ -2504,7 +2714,7 @@ export function planDeterministicCurriculumRepair(
               orderIndex: desiredOrder,
             });
           }
-        });
+        }
       }
     }
 
@@ -2543,6 +2753,8 @@ export function planDeterministicCurriculumRepair(
       completeNodesAfter,
       incompleteNodesAfter,
       promotedNodesCount,
+      preservedLockedOrCompleteNodesCount,
+      blockedByLock,
     },
   };
 }

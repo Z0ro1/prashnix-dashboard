@@ -33,6 +33,8 @@ import {
   AlertCircle,
   CheckSquare,
   Square,
+  Lock,
+  Unlock,
 } from 'lucide-react';
 import Link from 'next/link';
 import Papa from 'papaparse';
@@ -54,6 +56,7 @@ import {
 import {
   auditCurriculumHealth,
   classifyNodeCompletion,
+  isRecordLocked,
   isSpecialCurriculumNode,
   planDeterministicCurriculumRepair,
   planIncrementalCurriculumFit,
@@ -81,6 +84,7 @@ interface Unit {
   title: string;
   theme_color: string;
   order_index: number;
+  is_locked?: boolean | null;
 }
 
 interface NodeItem {
@@ -93,6 +97,7 @@ interface NodeItem {
   animation_preset: string;
   info_note: string;
   order_index: number;
+  is_locked?: boolean | null;
 }
 
 interface LessonItem {
@@ -349,6 +354,9 @@ export default function CurriculumBuilderPage() {
 
       const promotedTitles: string[] = [];
       for (const unitId of unitIdsToSync) {
+        const unitObj = fresh.units.find((u) => u.id === unitId);
+        if (isRecordLocked(unitObj?.is_locked)) continue;
+
         const unitNodes = fresh.nodes
           .filter((n) => n.unit_id === unitId)
           .sort((a, b) => (a.order_index || 0) - (b.order_index || 0));
@@ -360,20 +368,27 @@ export default function CurriculumBuilderPage() {
         });
 
         for (const item of evals) {
+          if (isRecordLocked(item.node.is_locked)) continue;
           const oldType = (item.node.node_type || '').trim().toLowerCase();
           if (oldType !== 'complete' && item.summary.status === 'complete' && cleanIds.includes(item.node.id)) {
             promotedTitles.push(item.node.title);
           }
         }
 
-        const completeNodes = evals.filter((e) => !isSpecialCurriculumNode(e.node.node_type) && e.summary.status === 'complete');
-        const incompleteNodes = evals.filter((e) => !isSpecialCurriculumNode(e.node.node_type) && e.summary.status !== 'complete');
-        const specialNodes = evals.filter((e) => isSpecialCurriculumNode(e.node.node_type));
+        const lockedSlots = new Set(
+          evals.filter((e) => isRecordLocked(e.node.is_locked)).map((e) => e.node.order_index)
+        );
+        const unlocked = evals.filter((e) => !isRecordLocked(e.node.is_locked));
+        const completeNodes = unlocked.filter((e) => !isSpecialCurriculumNode(e.node.node_type) && e.summary.status === 'complete');
+        const incompleteNodes = unlocked.filter((e) => !isSpecialCurriculumNode(e.node.node_type) && e.summary.status !== 'complete');
+        const specialNodes = unlocked.filter((e) => isSpecialCurriculumNode(e.node.node_type));
         const ordered = [...completeNodes, ...incompleteNodes, ...specialNodes];
 
-        for (let i = 0; i < ordered.length; i++) {
-          const { node, summary } = ordered[i];
-          const targetOrder = i + 1;
+        let nextSlot = 1;
+        for (const { node, summary } of ordered) {
+          while (lockedSlots.has(nextSlot)) nextSlot += 1;
+          const targetOrder = nextSlot;
+          nextSlot += 1;
           const targetType = summary.status === 'special' ? (node.node_type || 'milestone') : summary.targetDbNodeType;
           if (node.order_index !== targetOrder || (node.node_type || '').trim() !== targetType) {
             const payload: Record<string, unknown> = {
@@ -534,6 +549,69 @@ export default function CurriculumBuilderPage() {
       toast('success', 'Updated Successfully', `${selection.type.toUpperCase()} settings have been saved.`);
     } catch (err: unknown) {
       toast('error', 'Update Failed', formatErrorMessage(err, 'Unknown error'));
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
+  // Manual Admin-only Lock / Unlock Toggles (Audit & Auto-Pack + PDF Auto-Fit never overwrite)
+  const handleToggleUnitLock = async (unit: Unit) => {
+    const nextLocked = !isRecordLocked(unit.is_locked);
+    setActionLoading(true);
+    try {
+      const { error } = await supabase
+        .from('units')
+        .update({ is_locked: nextLocked })
+        .eq('id', unit.id);
+      if (error) throw error;
+
+      setUnits((prev) =>
+        prev.map((u) => (u.id === unit.id ? { ...u, is_locked: nextLocked } : u))
+      );
+      if (selection?.type === 'unit' && selection.item.id === unit.id) {
+        setSelection({ type: 'unit', item: { ...selection.item, is_locked: nextLocked } });
+        setEditForm((prev: Record<string, unknown>) => ({ ...prev, is_locked: nextLocked }));
+      }
+      toast(
+        'success',
+        nextLocked ? 'Unit Locked' : 'Unit Unlocked',
+        nextLocked
+          ? `"${unit.title}" is now frozen from Audit & Auto-Pack. Manual editing still works.`
+          : `"${unit.title}" is unlocked and can now be packed or extended.`
+      );
+    } catch (err: unknown) {
+      toast('error', 'Lock Update Failed', formatErrorMessage(err, 'Unknown error'));
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
+  const handleToggleNodeLock = async (node: NodeItem) => {
+    const nextLocked = !isRecordLocked(node.is_locked);
+    setActionLoading(true);
+    try {
+      const { error } = await supabase
+        .from('nodes')
+        .update({ is_locked: nextLocked })
+        .eq('id', node.id);
+      if (error) throw error;
+
+      setNodes((prev) =>
+        prev.map((n) => (n.id === node.id ? { ...n, is_locked: nextLocked } : n))
+      );
+      if (selection?.type === 'node' && selection.item.id === node.id) {
+        setSelection({ type: 'node', item: { ...selection.item, is_locked: nextLocked } });
+        setEditForm((prev: Record<string, unknown>) => ({ ...prev, is_locked: nextLocked }));
+      }
+      toast(
+        'success',
+        nextLocked ? 'Node Locked' : 'Node Unlocked',
+        nextLocked
+          ? `"${node.title}" is frozen from Audit & Auto-Pack. Manual edits stay enabled.`
+          : `"${node.title}" is unlocked for Audit & Auto-Pack.`
+      );
+    } catch (err: unknown) {
+      toast('error', 'Lock Update Failed', formatErrorMessage(err, 'Unknown error'));
     } finally {
       setActionLoading(false);
     }
@@ -877,6 +955,18 @@ export default function CurriculumBuilderPage() {
   // Deterministic Multi-Subject 5x25 Easy -> Hard packing for a single Node (never creates 0-Q dummy lessons)
   const handleRebalanceNode = async (nodeId: string) => {
     const targetNode = nodes.find((n) => n.id === nodeId);
+    const parentUnit = targetNode ? units.find((u) => u.id === targetNode.unit_id) : undefined;
+    if (isRecordLocked(targetNode?.is_locked) || isRecordLocked(parentUnit?.is_locked)) {
+      customAlert(
+        'Locked from Auto-Pack',
+        `"${targetNode?.title || 'This node'}" is locked${
+          isRecordLocked(parentUnit?.is_locked) ? ` (parent Unit "${parentUnit?.title}" is locked)` : ''
+        }. Unlock it first if you want Auto-Pack to reorganize it, or continue editing its questions manually.`,
+        'info'
+      );
+      return;
+    }
+
     confirm({
       title: `Auto-Pack "${targetNode?.title || 'Node'}" (5×25 Multi-Subject)?`,
       message: `Deterministically sorts all existing questions Easy → Hard into the 5-Lesson Multi-Subject layout (L1 Marathi, L2 GK, L3 Maths, L4 Reasoning, L5 Mixed Boss — 25 Qs each), auto-promotes to Complete if all 5 slots fill, removes empty 0-Q lessons, and cascades surplus to a new Incomplete node if needed.`,
@@ -954,6 +1044,15 @@ export default function CurriculumBuilderPage() {
   const handleAutoCascadeNode = async (nodeId: string) => {
     const sourceNode = nodes.find((n) => n.id === nodeId);
     if (!sourceNode) return;
+    const parentUnit = units.find((u) => u.id === sourceNode.unit_id);
+    if (isRecordLocked(sourceNode.is_locked) || isRecordLocked(parentUnit?.is_locked)) {
+      customAlert(
+        'Locked from Auto-Cascade',
+        `"${sourceNode.title}" is locked. Unlock it first if you want Auto-Cascade to split its lessons.`,
+        'info'
+      );
+      return;
+    }
 
     const nodeLessons = lessons
       .filter((l) => l.node_id === nodeId)
@@ -2415,14 +2514,15 @@ Do you want to proceed?`,
 
   if (loading) {
     return (
-      <div className="p-8 flex items-center justify-center h-screen">
-        <Loader2 className="animate-spin text-indigo-600 mr-2" /> Loading Curriculum Data...
+      <div className="p-8 flex items-center justify-center min-h-[60vh] text-sm text-slate-500">
+        <Loader2 className="animate-spin text-slate-600 mr-2" size={18} />
+        Loading curriculum...
       </div>
     );
   }
 
   return (
-    <div className="max-w-7xl mx-auto h-[calc(100vh-80px)] flex flex-col pt-4">
+    <div className="max-w-7xl mx-auto h-[calc(100vh-64px)] min-h-[600px] flex flex-col gap-4">
       {/* Hidden File Inputs */}
       <input
         type="file"
@@ -2440,11 +2540,11 @@ Do you want to proceed?`,
       />
 
       {/* --- HEADER --- */}
-      <div className="flex flex-col md:flex-row md:items-baseline justify-between mb-4 px-2 gap-4 shrink-0">
+      <div className="flex flex-col md:flex-row md:items-baseline justify-between gap-4 shrink-0">
         <div>
           <h1 className="text-2xl font-medium text-slate-900 tracking-tight">Curriculum structure</h1>
           <p className="text-sm text-slate-500 mt-1">
-            Organize milestones, learning nodes, and lesson question pools for the Prashnix skill path.
+            Organize units, learning nodes, locks, and 5×25 lesson pools for the Prashnix skill path.
           </p>
         </div>
 
@@ -2503,9 +2603,9 @@ Do you want to proceed?`,
             className={`px-3 py-1.5 rounded-lg flex items-center gap-1.5 transition-colors font-medium text-xs border ${
               healthAudit.isHealthy
                 ? 'bg-white border-slate-200 hover:bg-slate-50 text-slate-700'
-                : 'bg-amber-50 border-amber-300 hover:bg-amber-100 text-amber-900'
+                : 'bg-amber-50 border-amber-200 hover:bg-amber-100 text-amber-900'
             }`}
-            title="Audit & Auto-Pack all Units, Nodes, and Lessons into 5×25 Multi-Subject Nodes (Complete first, Incomplete trailing, Easy → Hard)"
+            title="Audit & Auto-Pack unlocked Incomplete nodes while preserving Complete & Locked items"
           >
             <RefreshCw size={13} className={healthAudit.isHealthy ? 'text-slate-500' : 'text-amber-600'} />
             Audit &amp; Auto-Pack
@@ -2522,75 +2622,81 @@ Do you want to proceed?`,
         </div>
       </div>
 
-      {/* --- CURRICULUM CRITERIA HEALTH BAR (5-Lesson Multi-Subject Nodes: Complete vs Incomplete) --- */}
+      {/* --- CURRICULUM CRITERIA HEALTH BAR (5-Lesson Multi-Subject Nodes: Complete vs Incomplete + Locks) --- */}
       {units.length > 0 && (
         <div
-          className={`mb-3 mx-1 px-4 py-2.5 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs shrink-0 ${
+          className={`px-4 py-2.5 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs shrink-0 ${
             healthAudit.isHealthy
-              ? 'bg-emerald-50/60 border-emerald-200 text-emerald-900'
-              : 'bg-amber-50/70 border-amber-200 text-amber-950'
+              ? 'bg-white border-slate-200 text-slate-700'
+              : 'bg-amber-50/60 border-amber-200 text-amber-950'
           }`}
         >
-          <div className="flex flex-wrap items-center gap-2.5">
-            <span className="font-semibold flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-medium flex items-center gap-1.5 text-slate-900">
               {healthAudit.isHealthy ? (
-                <CheckCircle2 size={14} className="text-emerald-600" />
+                <CheckCircle2 size={14} className="text-emerald-600 shrink-0" />
               ) : (
-                <AlertTriangle size={14} className="text-amber-600" />
+                <AlertTriangle size={14} className="text-amber-600 shrink-0" />
               )}
               {healthAudit.isHealthy
-                ? 'Curriculum 5×25 Multi-Subject: Packed & Synced'
-                : 'Curriculum Audit Found Fixable Issues:'}
+                ? 'Curriculum 5×25 Multi-Subject: Synced'
+                : 'Audit Found Fixable Unlocked Items'}
             </span>
-            <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-white/80 border border-black/5">
-              {healthAudit.totalAssignedQuestions} Qs live
+            <span className="font-mono text-[11px] px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 border border-slate-200">
+              {healthAudit.totalAssignedQuestions.toLocaleString()} Qs
             </span>
-            <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200">
-              {healthAudit.completeNodesCount} Complete Node{healthAudit.completeNodesCount === 1 ? '' : 's'}
+            <span className="text-[11px] font-medium px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-800 border border-emerald-200">
+              {healthAudit.completeNodesCount} Complete (Live)
             </span>
-            <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-200">
-              {healthAudit.incompleteNodesCount} Incomplete Node{healthAudit.incompleteNodesCount === 1 ? '' : 's'}
+            <span className="text-[11px] font-medium px-2 py-0.5 rounded-md bg-amber-50 text-amber-800 border border-amber-200">
+              {healthAudit.incompleteNodesCount} Incomplete (Hidden)
             </span>
+            {(healthAudit.lockedUnitsCount > 0 || healthAudit.lockedNodesCount > 0) && (
+              <span className="text-[11px] font-medium px-2 py-0.5 rounded-md bg-slate-100 text-slate-800 border border-slate-300 inline-flex items-center gap-1">
+                <Lock size={11} className="text-slate-600" />
+                {healthAudit.lockedUnitsCount}U • {healthAudit.lockedNodesCount}N Locked
+              </span>
+            )}
             {healthAudit.isHealthy && healthAudit.underfilledLessons.length > 0 && (
-              <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-white/80 text-slate-600 border border-slate-200">
-                {healthAudit.underfilledLessons.length} open slot(s) ready for next PDF
+              <span className="text-[11px] text-slate-500 px-1.5">
+                {healthAudit.underfilledLessons.length} open staging slot(s)
               </span>
             )}
             {healthAudit.mixedSubjectLegacyLessons > 0 && (
-              <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-orange-100 text-orange-900">
-                {healthAudit.mixedSubjectLegacyLessons} node(s) need 4-subject pack
+              <span className="text-[11px] font-medium px-2 py-0.5 rounded-md bg-amber-100/70 text-amber-900 border border-amber-200">
+                {healthAudit.mixedSubjectLegacyLessons} need subject pack
               </span>
             )}
             {healthAudit.nodesNeedingStatusSync > 0 && (
-              <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-indigo-100 text-indigo-900">
-                {healthAudit.nodesNeedingStatusSync} need Complete/Incomplete sync
+              <span className="text-[11px] font-medium px-2 py-0.5 rounded-md bg-slate-100 text-slate-800 border border-slate-200">
+                {healthAudit.nodesNeedingStatusSync} status sync
               </span>
             )}
             {healthAudit.misorderedNodesCount > 0 && (
-              <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-purple-100 text-purple-900">
-                {healthAudit.misorderedNodesCount} Complete node(s) out of order
+              <span className="text-[11px] font-medium px-2 py-0.5 rounded-md bg-slate-100 text-slate-800 border border-slate-200">
+                {healthAudit.misorderedNodesCount} order sync
               </span>
             )}
             {healthAudit.fragmentedSubjectNodes > 0 && (
-              <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-amber-100 text-amber-950">
+              <span className="text-[11px] font-medium px-2 py-0.5 rounded-md bg-amber-100/70 text-amber-900 border border-amber-200">
                 {healthAudit.packableCompleteNodesCount > 0
-                  ? `${healthAudit.packableCompleteNodesCount} new Complete node(s) can be packed`
+                  ? `${healthAudit.packableCompleteNodesCount} new Complete packable`
                   : `${healthAudit.fragmentedSubjectNodes} consolidatable gap(s)`}
               </span>
             )}
             {healthAudit.emptyLessonsCount > 0 && (
-              <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-rose-100 text-rose-800">
-                {healthAudit.emptyLessonsCount} empty (0 Qs)
+              <span className="text-[11px] font-medium px-2 py-0.5 rounded-md bg-rose-50 text-rose-800 border border-rose-200">
+                {healthAudit.emptyLessonsCount} empty lesson(s)
               </span>
             )}
             {healthAudit.emptyOverflowUnitsCount > 0 && (
-              <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-rose-100 text-rose-800">
+              <span className="text-[11px] font-medium px-2 py-0.5 rounded-md bg-rose-50 text-rose-800 border border-rose-200">
                 {healthAudit.emptyOverflowUnitsCount} empty overflow unit(s)
               </span>
             )}
             {healthAudit.waitingPoolQuestions > 0 && (
-              <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-sky-100 text-sky-900">
-                {healthAudit.waitingPoolQuestions} Qs in Waiting Pool
+              <span className="text-[11px] font-medium px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 border border-slate-200">
+                {healthAudit.waitingPoolQuestions} Waiting Pool Qs
               </span>
             )}
           </div>
@@ -2599,18 +2705,18 @@ Do you want to proceed?`,
               type="button"
               onClick={() => handleRebalanceAllNodes()}
               disabled={actionLoading}
-              className="shrink-0 bg-slate-900 hover:bg-slate-800 text-white px-3 py-1 rounded-lg text-[11px] font-medium transition-colors"
+              className="shrink-0 bg-slate-900 hover:bg-slate-800 text-white px-3 py-1.5 rounded-lg text-xs font-medium transition-colors"
             >
-              Auto-Pack 5×25 Multi-Subject →
+              Auto-Pack Unlocked →
             </button>
           )}
         </div>
       )}
 
       {/* --- MASTER-DETAIL SPLIT CONTAINER --- */}
-      <div className="flex flex-1 gap-6 min-h-0">
+      <div className="flex flex-1 gap-5 min-h-0">
         {/* LEFT PANEL: Tree View */}
-        <div className="w-1/3 bg-white rounded-xl shadow-sm border border-gray-200 flex flex-col overflow-hidden">
+        <div className="w-full lg:w-[405px] xl:w-[430px] shrink-0 bg-white rounded-xl border border-slate-200 flex flex-col overflow-hidden">
           {/* Tree Header & Search */}
           <div className="p-3.5 border-b border-slate-200 bg-slate-50/70 flex flex-col gap-2.5">
             <div className="flex items-center justify-between">
@@ -2643,7 +2749,7 @@ Do you want to proceed?`,
 
             {/* Tree Search Bar */}
             <div className="relative">
-              <Search size={14} className="absolute left-2.5 top-2.5 text-gray-400" />
+              <Search size={14} className="absolute left-2.5 top-2.5 text-slate-400" />
               <input
                 type="text"
                 placeholder="Search units, nodes, lessons..."
@@ -2655,18 +2761,18 @@ Do you want to proceed?`,
                     setExpandedNodes(new Set(nodes.map((n) => n.id)));
                   }
                 }}
-                className="w-full bg-white border border-gray-200 pl-8 pr-3 py-1.5 rounded-lg text-xs outline-none focus:border-indigo-500 text-gray-800"
+                className="w-full bg-white border border-slate-200 pl-8 pr-3 py-1.5 rounded-lg text-xs outline-none focus:border-slate-400 text-slate-900 placeholder-slate-400"
               />
             </div>
 
             {/* Complete vs Incomplete Node Filter Tabs */}
-            <div className="grid grid-cols-3 gap-1 bg-slate-200/60 p-0.5 rounded-lg text-[11px] font-semibold">
+            <div className="grid grid-cols-3 gap-1 bg-slate-100 p-1 rounded-lg text-[11px] font-medium">
               <button
                 type="button"
                 onClick={() => setNodeStatusFilter('all')}
                 className={`py-1 rounded-md transition-colors ${
                   nodeStatusFilter === 'all'
-                    ? 'bg-white text-slate-900 shadow-xs'
+                    ? 'bg-slate-900 text-white'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
@@ -2678,13 +2784,14 @@ Do you want to proceed?`,
                   setNodeStatusFilter('complete');
                   setExpandedUnits(new Set(units.map((u) => u.id)));
                 }}
-                className={`py-1 rounded-md transition-colors ${
+                className={`py-1 rounded-md transition-colors flex items-center justify-center gap-1 ${
                   nodeStatusFilter === 'complete'
-                    ? 'bg-emerald-600 text-white shadow-xs'
-                    : 'text-emerald-700 hover:bg-emerald-50/70'
+                    ? 'bg-slate-900 text-white'
+                    : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                Complete ({healthAudit.completeNodesCount})
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                Live ({healthAudit.completeNodesCount})
               </button>
               <button
                 type="button"
@@ -2692,28 +2799,30 @@ Do you want to proceed?`,
                   setNodeStatusFilter('incomplete');
                   setExpandedUnits(new Set(units.map((u) => u.id)));
                 }}
-                className={`py-1 rounded-md transition-colors ${
+                className={`py-1 rounded-md transition-colors flex items-center justify-center gap-1 ${
                   nodeStatusFilter === 'incomplete'
-                    ? 'bg-amber-600 text-white shadow-xs'
-                    : 'text-amber-800 hover:bg-amber-50/70'
+                    ? 'bg-slate-900 text-white'
+                    : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                Incomplete ({healthAudit.incompleteNodesCount})
+                <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
+                Staging ({healthAudit.incompleteNodesCount})
               </button>
             </div>
           </div>
 
           {/* Tree Scroll List */}
-          <div className="p-3 overflow-y-auto flex-1 space-y-1.5">
+          <div className="p-2.5 overflow-y-auto flex-1 space-y-1">
             {filteredUnits.length === 0 ? (
-              <div className="text-gray-400 text-center py-10 text-xs">
-                {treeSearch ? 'No curriculum matching search.' : 'No units found. Click "Add Unit" or "Auto-Build".'}
+              <div className="text-slate-400 text-center py-10 text-xs">
+                {treeSearch ? 'No curriculum matching search.' : 'No units found. Click "Add unit".'}
               </div>
             ) : (
               filteredUnits.map((unit) => {
                 const isSelectedUnit = selection?.type === 'unit' && selection.item.id === unit.id;
                 const unitNodes = nodes.filter((n) => n.unit_id === unit.id);
                 const isExpandedUnit = expandedUnits.has(unit.id);
+                const unitLocked = isRecordLocked(unit.is_locked);
 
                 return (
                   <div key={unit.id} className="select-none">
@@ -2736,57 +2845,78 @@ Do you want to proceed?`,
                         if (dragOverTargetId === unit.id) setDragOverTargetId(null);
                       }}
                       onDrop={(e) => handleDropOnUnit(e, unit.id)}
-                      className={`flex items-center justify-between p-2 rounded-lg cursor-pointer transition-all ${
+                      className={`flex items-center justify-between gap-2 px-2 py-2 rounded-lg cursor-pointer transition-colors ${
                         dragOverTargetId === unit.id
-                          ? 'ring-2 ring-indigo-500 bg-indigo-50/70 border-l-4 border-indigo-600'
+                          ? 'ring-1 ring-slate-900 bg-slate-100 border-l-2 border-slate-900'
                           : isSelectedUnit
-                          ? 'bg-indigo-50 border-l-4 border-indigo-600'
-                          : 'hover:bg-gray-50 border-l-4 border-transparent'
+                          ? 'bg-slate-100 border-l-2 border-slate-900'
+                          : 'hover:bg-slate-50 border-l-2 border-transparent'
                       }`}
                     >
-                      <div className="flex items-center gap-2 font-medium text-gray-800 text-sm truncate">
+                      <div className="flex items-center gap-2 font-medium text-slate-900 text-xs min-w-0 flex-1">
                         {isExpandedUnit ? (
-                          <ChevronDown size={15} className="text-gray-400 shrink-0" />
+                          <ChevronDown size={14} className="text-slate-400 shrink-0" />
                         ) : (
-                          <ChevronRight size={15} className="text-gray-400 shrink-0" />
+                          <ChevronRight size={14} className="text-slate-400 shrink-0" />
                         )}
                         <div
-                          className="w-3 h-3 rounded-full shrink-0 shadow-sm"
-                          style={{ backgroundColor: unit.theme_color || '#4f46e5' }}
+                          className="w-2.5 h-2.5 rounded-full shrink-0"
+                          style={{ backgroundColor: unit.theme_color || '#0f172a' }}
                         />
-                        <span className="truncate">
+                        <span className="truncate" title={unit.title}>
                           {unit.display_id} - {unit.title}
                         </span>
                       </div>
                       <div className="flex items-center gap-1 shrink-0">
                         <span
-                          className={`text-[10px] font-medium px-1.5 py-0.5 rounded-full ${
+                          className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${
                             unitNodes.length > 8
-                              ? 'bg-amber-100 text-amber-800 font-extrabold border border-amber-300'
-                              : 'bg-gray-100 text-gray-500'
+                              ? 'bg-amber-50 text-amber-800 font-semibold border-amber-200'
+                              : 'bg-slate-50 text-slate-600 border-slate-200'
                           }`}
                           title={unitNodes.length > 8 ? `Over limit! ${unitNodes.length} nodes (limit is 8)` : undefined}
                         >
-                          {unitNodes.length}/8 • {curriculumCounts.byUnit.get(unit.id) || 0} Qs
+                          {unitNodes.length}/8 • {curriculumCounts.byUnit.get(unit.id) || 0}
                         </span>
                         <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleToggleUnitLock(unit);
+                          }}
+                          disabled={actionLoading}
+                          className={`p-1 rounded transition-colors ${
+                            unitLocked
+                              ? 'bg-slate-900 text-white hover:bg-slate-800'
+                              : 'text-slate-400 hover:text-slate-800 hover:bg-slate-200/70'
+                          }`}
+                          title={
+                            unitLocked
+                              ? 'Unit Locked (protected from Audit & Auto-Pack — click to unlock)'
+                              : 'Lock Unit to protect from Audit & Auto-Pack'
+                          }
+                        >
+                          {unitLocked ? <Lock size={12} /> : <Unlock size={12} />}
+                        </button>
+                        <button
+                          type="button"
                           onClick={(e) => {
                             e.stopPropagation();
                             openModal('node', unit.id);
                           }}
-                          className="text-indigo-600 hover:bg-indigo-100 p-1 rounded"
+                          className="text-slate-500 hover:text-slate-900 hover:bg-slate-200/70 p-1 rounded transition-colors"
                           title="Add Node under this Unit"
                         >
-                          <Plus size={14} />
+                          <Plus size={13} />
                         </button>
                       </div>
                     </div>
 
                     {/* Nodes under Unit */}
                     {isExpandedUnit && (
-                      <div className="ml-5 mt-1 space-y-1 border-l-2 border-indigo-100 pl-2">
+                      <div className="ml-4 mt-1 space-y-0.5 border-l border-slate-200 pl-2">
                         {unitNodes.length === 0 ? (
-                          <div className="text-[11px] text-gray-400 py-1 pl-2 italic">
+                          <div className="text-[11px] text-slate-400 py-1.5 pl-2 italic">
                             No nodes yet. Click + to add one.
                           </div>
                         ) : (
@@ -2804,6 +2934,8 @@ Do you want to proceed?`,
                             const isCompleteNode = auditSummary?.status === 'complete';
                             const isIncompleteNode = auditSummary?.status === 'incomplete';
                             const nodeQTotal = curriculumCounts.byNode.get(node.id) || 0;
+                            const explicitNodeLocked = isRecordLocked(node.is_locked);
+                            const effectiveLocked = unitLocked || explicitNodeLocked;
 
                             return (
                               <div key={node.id}>
@@ -2834,58 +2966,56 @@ Do you want to proceed?`,
                                     n.has(node.id) ? n.delete(node.id) : n.add(node.id);
                                     setExpandedNodes(n);
                                   }}
-                                  className={`flex items-center justify-between p-1.5 rounded-lg cursor-pointer transition-all ${
+                                  className={`flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-lg cursor-pointer transition-colors ${
                                     dragOverTargetId === node.id
-                                      ? 'ring-2 ring-indigo-500 bg-indigo-50'
+                                      ? 'ring-1 ring-slate-900 bg-slate-100'
                                       : isSelectedNode
-                                      ? 'bg-indigo-50 text-indigo-700 font-semibold'
-                                      : 'hover:bg-gray-50 text-gray-700'
+                                      ? 'bg-slate-100 text-slate-900 font-medium'
+                                      : 'hover:bg-slate-50 text-slate-700'
                                   }`}
                                 >
-                                  <div className="flex items-center gap-2 text-xs font-medium truncate">
+                                  <div className="flex items-center gap-1.5 text-xs min-w-0 flex-1">
                                     {isExpandedNode ? (
-                                      <ChevronDown size={13} className="text-gray-400 shrink-0" />
+                                      <ChevronDown size={13} className="text-slate-400 shrink-0" />
                                     ) : (
-                                      <ChevronRight size={13} className="text-gray-400 shrink-0" />
+                                      <ChevronRight size={13} className="text-slate-400 shrink-0" />
                                     )}
                                     <Target
-                                      size={14}
+                                      size={13}
                                       className={
-                                        node.node_type === 'reward'
-                                          ? 'text-yellow-500 shrink-0'
-                                          : node.node_type === 'boss'
-                                          ? 'text-red-500 shrink-0'
-                                          : isCompleteNode
+                                        isCompleteNode
                                           ? 'text-emerald-600 shrink-0'
                                           : isIncompleteNode
                                           ? 'text-amber-500 shrink-0'
-                                          : 'text-emerald-500 shrink-0'
+                                          : 'text-slate-400 shrink-0'
                                       }
                                     />
-                                    <span className="truncate">{node.title}</span>
+                                    <span className="truncate" title={node.title}>
+                                      {node.title}
+                                    </span>
                                   </div>
                                   <div className="flex items-center gap-1 shrink-0">
                                     {isCompleteNode && (
                                       <span
-                                        className="text-[9.5px] font-bold px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200"
-                                        title="Complete Multi-Subject Node (5/5 lessons • 125 Qs)"
+                                        className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200"
+                                        title="Complete Multi-Subject Node (5/5 lessons • 125 Qs — Visible in app)"
                                       >
-                                        Complete
+                                        Live
                                       </span>
                                     )}
                                     {isIncompleteNode && (
                                       <span
-                                        className="text-[9.5px] font-bold px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-200"
-                                        title={`Incomplete Node (${nodeQTotal}/125 Qs). Automatically promotes to Complete when all 5 slots reach 25 Qs.`}
+                                        className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200"
+                                        title={`Staging Incomplete Node (${nodeQTotal}/125 Qs — Hidden from app users until 5×25 complete)`}
                                       >
-                                        Incomplete • {nodeQTotal}
+                                        {nodeQTotal}/125
                                       </span>
                                     )}
                                     <span
-                                      className={`text-[10px] font-medium px-1.5 py-0.5 rounded-full ${
+                                      className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${
                                         nodeLessons.length > 5
-                                          ? 'bg-rose-100 text-rose-700 font-extrabold border border-rose-300 flex items-center gap-0.5'
-                                          : 'bg-gray-100 text-gray-500'
+                                          ? 'bg-rose-50 text-rose-700 font-semibold border-rose-200 flex items-center gap-0.5'
+                                          : 'bg-slate-50 text-slate-500 border-slate-200'
                                       }`}
                                       title={
                                         nodeLessons.length > 5
@@ -2897,44 +3027,71 @@ Do you want to proceed?`,
                                     </span>
                                     {nodeLessons.length > 5 && (
                                       <button
+                                        type="button"
                                         onClick={(e) => {
                                           e.stopPropagation();
                                           handleAutoCascadeNode(node.id);
                                         }}
-                                        className="text-rose-600 hover:bg-rose-100 p-1 rounded font-bold transition-colors"
-                                        title={`Over limit! Click to Auto-Cascade ${nodeLessons.length} lessons into 5-lesson nodes`}
+                                        className="text-rose-600 hover:bg-rose-50 p-1 rounded transition-colors"
+                                        title={`Over limit! Click to Auto-Cascade ${nodeLessons.length} lessons`}
                                       >
-                                        <Split size={13} />
+                                        <Split size={12} />
                                       </button>
                                     )}
                                     <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleToggleNodeLock(node);
+                                      }}
+                                      disabled={actionLoading}
+                                      className={`p-1 rounded transition-colors ${
+                                        explicitNodeLocked
+                                          ? 'bg-slate-900 text-white hover:bg-slate-800'
+                                          : effectiveLocked
+                                          ? 'bg-slate-200 text-slate-700 hover:bg-slate-300'
+                                          : 'text-slate-400 hover:text-slate-800 hover:bg-slate-200/70'
+                                      }`}
+                                      title={
+                                        explicitNodeLocked
+                                          ? 'Node Locked (protected from Audit & Auto-Pack — click to unlock)'
+                                          : unitLocked
+                                          ? 'Protected by Locked parent Unit (click to toggle individual node lock)'
+                                          : 'Lock Node to protect from Audit & Auto-Pack'
+                                      }
+                                    >
+                                      {effectiveLocked ? <Lock size={11} /> : <Unlock size={11} />}
+                                    </button>
+                                    <button
+                                      type="button"
                                       onClick={(e) => {
                                         e.stopPropagation();
                                         openMoveModal('node', node.id, unit.id, node.title);
                                       }}
-                                      className="text-gray-400 hover:text-indigo-600 hover:bg-indigo-50 p-1 rounded transition-colors"
+                                      className="text-slate-400 hover:text-slate-800 hover:bg-slate-200/70 p-1 rounded transition-colors"
                                       title="Move Node to another Unit"
                                     >
-                                      <Move size={13} />
+                                      <Move size={12} />
                                     </button>
                                     <button
+                                      type="button"
                                       onClick={(e) => {
                                         e.stopPropagation();
                                         openModal('lesson', node.id);
                                       }}
-                                      className="text-indigo-600 hover:bg-indigo-100 p-1 rounded"
+                                      className="text-slate-500 hover:text-slate-900 hover:bg-slate-200/70 p-1 rounded transition-colors"
                                       title="Add Lesson under this Node"
                                     >
-                                      <Plus size={13} />
+                                      <Plus size={12} />
                                     </button>
                                   </div>
                                 </div>
 
                                 {/* Lessons under Node */}
                                 {isExpandedNode && (
-                                  <div className="ml-5 mt-1 space-y-1 border-l-2 border-gray-100 pl-2">
+                                  <div className="ml-4 mt-0.5 space-y-0.5 border-l border-slate-200 pl-2">
                                     {nodeLessons.length === 0 ? (
-                                      <div className="text-[11px] text-gray-400 py-1 pl-2 italic">
+                                      <div className="text-[11px] text-slate-400 py-1 pl-2 italic">
                                         No lessons yet.
                                       </div>
                                     ) : (
@@ -2958,42 +3115,42 @@ Do you want to proceed?`,
                                             }
                                             onDragEnd={handleDragEnd}
                                             onClick={() => selectItem('lesson', lesson)}
-                                            className={`flex items-center justify-between p-1.5 rounded-lg cursor-pointer text-xs transition-colors ${
+                                            className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg cursor-pointer text-xs transition-colors ${
                                               isSelectedLesson
-                                                ? 'bg-indigo-100 text-indigo-900 font-bold border-l-2 border-indigo-700'
-                                                : 'hover:bg-gray-100 text-gray-600'
+                                                ? 'bg-slate-100 text-slate-900 font-medium border-l-2 border-slate-900'
+                                                : 'hover:bg-slate-50 text-slate-600'
                                             }`}
                                           >
-                                            <div className="flex items-center gap-2 truncate">
+                                            <div className="flex items-center gap-2 min-w-0 flex-1">
                                               <BookOpen
-                                                size={13}
+                                                size={12}
                                                 className={
                                                   isSelectedLesson
-                                                    ? 'text-indigo-700'
-                                                    : 'text-gray-400'
+                                                    ? 'text-slate-900 shrink-0'
+                                                    : 'text-slate-400 shrink-0'
                                                 }
                                               />
-                                              <span className="truncate">{lesson.title}</span>
+                                              <span className="truncate" title={lesson.title}>{lesson.title}</span>
                                             </div>
                                             <div className="flex items-center gap-1 shrink-0">
                                               {(() => {
                                                 const qCount = curriculumCounts.byLesson.get(lesson.id) || 0;
                                                 const badgeCls =
                                                   qCount === 25
-                                                    ? 'bg-emerald-100 text-emerald-800'
+                                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                                                     : qCount === 0
-                                                    ? 'bg-rose-100 text-rose-700'
+                                                    ? 'bg-rose-50 text-rose-700 border-rose-200'
                                                     : qCount > 25
-                                                    ? 'bg-purple-100 text-purple-800'
-                                                    : 'bg-amber-100 text-amber-800';
+                                                    ? 'bg-amber-100 text-amber-900 border-amber-300'
+                                                    : 'bg-amber-50 text-amber-800 border-amber-200';
                                                 return (
                                                   <span
-                                                    className={`text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded ${badgeCls}`}
+                                                    className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${badgeCls}`}
                                                     title={
                                                       qCount === 25
                                                         ? 'Full 25-question lesson'
                                                         : qCount < 25
-                                                        ? `Incomplete: needs ${25 - qCount} more question(s) to reach 25`
+                                                        ? `Staging: needs ${25 - qCount} more question(s) to reach 25`
                                                         : `${qCount} questions (over 25 limit)`
                                                     }
                                                   >
@@ -3002,6 +3159,7 @@ Do you want to proceed?`,
                                                 );
                                               })()}
                                               <button
+                                                type="button"
                                                 onClick={(e) => {
                                                   e.stopPropagation();
                                                   openMoveModal(
@@ -3011,10 +3169,10 @@ Do you want to proceed?`,
                                                     lesson.title
                                                   );
                                                 }}
-                                                className="text-gray-400 hover:text-indigo-600 hover:bg-indigo-100 p-1 rounded transition-colors"
+                                                className="text-slate-400 hover:text-slate-900 hover:bg-slate-200/70 p-1 rounded transition-colors"
                                                 title="Move Lesson to another Node"
                                               >
-                                                <ArrowRightLeft size={12} />
+                                                <ArrowRightLeft size={11} />
                                               </button>
                                             </div>
                                           </div>
@@ -3037,7 +3195,7 @@ Do you want to proceed?`,
         </div>
 
         {/* RIGHT PANEL: Details & Editor */}
-        <div className="w-2/3 bg-white rounded-xl shadow-sm border border-slate-200 flex flex-col overflow-hidden relative">
+        <div className="flex-1 min-w-0 bg-white rounded-xl border border-slate-200 flex flex-col overflow-hidden relative">
           {!selection ? (
             <div className="flex-1 flex flex-col items-center justify-center text-slate-400 p-8 text-center">
               <div className="w-12 h-12 rounded-xl bg-slate-100 flex items-center justify-center text-slate-400 mb-3 border border-slate-200">
@@ -3045,7 +3203,7 @@ Do you want to proceed?`,
               </div>
               <h2 className="text-sm font-medium text-slate-800">Select an item to view and edit</h2>
               <p className="mt-1 text-xs text-slate-500 max-w-sm leading-relaxed">
-                Choose a unit, node, or lesson from the hierarchy on the left, or get started by adding a unit or importing CSV data.
+                Choose a unit, node, or lesson from the hierarchy on the left. Only Complete nodes appear to learners in the app.
               </p>
               <div className="mt-4 flex items-center gap-2">
                 <button
@@ -3067,22 +3225,62 @@ Do you want to proceed?`,
           ) : (
             <div className="flex flex-col h-full">
               {/* Detail Header */}
-              <div className="p-5 border-b border-gray-100 bg-gray-50/70 flex justify-between items-start shrink-0">
-                <div className="flex-1 mr-4">
-                  <div className="text-[11px] font-mono text-indigo-600 font-bold uppercase tracking-wider mb-1 flex items-center gap-1.5">
+              <div className="px-6 py-4 border-b border-slate-200 bg-slate-50/70 flex flex-wrap justify-between items-start gap-3 shrink-0">
+                <div className="flex-1 min-w-[220px]">
+                  <div className="text-[11px] font-mono text-slate-500 font-semibold uppercase tracking-wider mb-1 flex items-center gap-1.5">
                     {selection.type === 'unit' && <Layers size={13} />}
                     {selection.type === 'node' && <Target size={13} />}
                     {selection.type === 'lesson' && <BookOpen size={13} />}
-                    {selection.type} SETTINGS
+                    {selection.type} settings
                   </div>
                   <input
                     type="text"
                     value={editForm.title || ''}
                     onChange={(e) => setEditForm({ ...editForm, title: e.target.value })}
-                    className="text-2xl font-bold bg-transparent border-b-2 border-transparent hover:border-gray-300 focus:border-indigo-600 outline-none text-gray-900 transition-colors w-full pb-1"
+                    className="text-xl font-medium bg-transparent border-b border-transparent hover:border-slate-300 focus:border-slate-900 outline-none text-slate-900 transition-colors w-full pb-0.5"
                   />
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
+                  {(selection.type === 'unit' || selection.type === 'node') && (() => {
+                    const isItemLocked =
+                      selection.type === 'unit'
+                        ? isRecordLocked(
+                            units.find((u) => u.id === selection.item.id)?.is_locked ??
+                              selection.item.is_locked
+                          )
+                        : isRecordLocked(
+                            nodes.find((n) => n.id === selection.item.id)?.is_locked ??
+                              selection.item.is_locked
+                          );
+                    return (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (selection.type === 'unit') {
+                            const liveUnit = units.find((u) => u.id === selection.item.id) || selection.item;
+                            handleToggleUnitLock(liveUnit);
+                          } else {
+                            const liveNode = nodes.find((n) => n.id === selection.item.id) || selection.item;
+                            handleToggleNodeLock(liveNode);
+                          }
+                        }}
+                        disabled={actionLoading}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 border transition-colors ${
+                          isItemLocked
+                            ? 'bg-slate-900 text-white border-slate-900 hover:bg-slate-800'
+                            : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                        }`}
+                        title={
+                          isItemLocked
+                            ? 'Locked from Audit & Auto-Pack (manual editing stays enabled). Click to unlock.'
+                            : 'Click to lock from Audit & Auto-Pack'
+                        }
+                      >
+                        {isItemLocked ? <Lock size={13} /> : <Unlock size={13} className="text-slate-500" />}
+                        {isItemLocked ? 'Locked' : 'Unlocked'}
+                      </button>
+                    );
+                  })()}
                   {selection.type === 'node' && (
                     <button
                       onClick={() =>
@@ -3093,11 +3291,11 @@ Do you want to proceed?`,
                           selection.item.title
                         )
                       }
-                      className="px-3 py-2 text-gray-700 bg-white border border-gray-300 hover:bg-gray-50 rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-2xs transition-colors"
+                      className="px-3 py-1.5 text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors"
                       title="Move Node to another Unit"
                     >
-                      <Move size={14} className="text-indigo-600" />
-                      Move Node
+                      <Move size={13} className="text-slate-500" />
+                      Move node
                     </button>
                   )}
                   {selection.type === 'lesson' && (
@@ -3110,26 +3308,26 @@ Do you want to proceed?`,
                           selection.item.title
                         )
                       }
-                      className="px-3 py-2 text-gray-700 bg-white border border-gray-300 hover:bg-gray-50 rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-2xs transition-colors"
+                      className="px-3 py-1.5 text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors"
                       title="Move Lesson to another Node"
                     >
-                      <ArrowRightLeft size={14} className="text-indigo-600" />
-                      Move Lesson
+                      <ArrowRightLeft size={13} className="text-slate-500" />
+                      Move lesson
                     </button>
                   )}
                   <button
                     onClick={() => handleDelete(selection.type + 's', selection.item.id)}
-                    className="p-2 text-red-500 hover:bg-red-50 rounded-lg transition-colors"
+                    className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors border border-transparent hover:border-rose-200"
                     title="Delete"
                   >
-                    <Trash2 size={18} />
+                    <Trash2 size={16} />
                   </button>
                   <button
                     onClick={handleUpdate}
                     disabled={actionLoading}
-                    className="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded-lg font-medium flex items-center gap-2 transition-colors disabled:opacity-50 text-sm shadow-sm"
+                    className="bg-slate-900 hover:bg-slate-800 text-white px-4 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition-colors disabled:opacity-50 text-xs"
                   >
-                    {actionLoading ? <Loader2 size={16} className="animate-spin" /> : <Save size={16} />}
+                    {actionLoading ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />}
                     Save
                   </button>
                 </div>
@@ -3138,10 +3336,53 @@ Do you want to proceed?`,
               {/* Detail Body */}
               <div className="p-6 overflow-y-auto flex-1">
                 {/* Unit Specific Fields */}
-                {selection.type === 'unit' && (
-                  <div className="space-y-6">
+                {selection.type === 'unit' && (() => {
+                  const liveUnit = units.find((u) => u.id === selection.item.id) || selection.item;
+                  const unitLocked = isRecordLocked(liveUnit.is_locked);
+                  return (
+                  <div className="space-y-5">
+                    <div
+                      className={`p-3.5 rounded-xl border text-xs flex items-center justify-between gap-3 ${
+                        unitLocked
+                          ? 'bg-slate-50 border-slate-300 text-slate-800'
+                          : 'bg-white border-slate-200 text-slate-600'
+                      }`}
+                    >
+                      <div className="flex items-start gap-2.5">
+                        {unitLocked ? (
+                          <Lock size={15} className="text-slate-800 shrink-0 mt-0.5" />
+                        ) : (
+                          <Unlock size={15} className="text-slate-400 shrink-0 mt-0.5" />
+                        )}
+                        <div>
+                          <div className="font-medium text-slate-900">
+                            {unitLocked
+                              ? 'Unit is Locked from Audit & Auto-Pack'
+                              : 'Unit is Unlocked for Auto-Pack'}
+                          </div>
+                          <div className="text-[11px] text-slate-500 mt-0.5">
+                            {unitLocked
+                              ? 'PDF Auto-Fit and Audit & Auto-Pack will not add, move, or modify nodes inside this unit. Only you can unlock it; manual edits still work.'
+                              : 'Audit & Auto-Pack can fill unlocked Incomplete nodes here while preserving Complete & Locked nodes.'}
+                          </div>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleToggleUnitLock(liveUnit)}
+                        disabled={actionLoading}
+                        className={`shrink-0 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                          unitLocked
+                            ? 'bg-white border-slate-300 text-slate-800 hover:bg-slate-100'
+                            : 'bg-slate-900 border-slate-900 text-white hover:bg-slate-800'
+                        }`}
+                      >
+                        {unitLocked ? 'Unlock unit' : 'Lock unit'}
+                      </button>
+                    </div>
+
                     <div>
-                      <label className="block text-sm font-medium text-gray-700 mb-2">
+                      <label className="block text-xs font-medium text-slate-700 mb-2">
                         Theme Color
                       </label>
                       <div className="flex gap-3 items-center">
@@ -3151,7 +3392,7 @@ Do you want to proceed?`,
                           onChange={(e) =>
                             setEditForm({ ...editForm, theme_color: e.target.value })
                           }
-                          className="h-11 w-11 rounded-lg cursor-pointer border-0 p-0 shadow-sm"
+                          className="h-10 w-10 rounded-lg cursor-pointer border border-slate-200 p-0.5 bg-white"
                         />
                         <input
                           type="text"
@@ -3159,18 +3400,78 @@ Do you want to proceed?`,
                           onChange={(e) =>
                             setEditForm({ ...editForm, theme_color: e.target.value })
                           }
-                          className="border border-gray-300 rounded-lg px-3 py-2 uppercase font-mono text-gray-900 w-32 text-sm"
+                          className="border border-slate-200 rounded-lg px-3 py-2 uppercase font-mono text-slate-900 bg-white w-32 text-xs focus:border-slate-400 outline-none"
                         />
                       </div>
                     </div>
                   </div>
-                )}
+                  );
+                })()}
 
                 {/* Node Specific Fields */}
-                {selection.type === 'node' && (
-                  <div className="grid grid-cols-2 gap-6 mb-6">
+                {selection.type === 'node' && (() => {
+                  const liveNode = nodes.find((n) => n.id === selection.item.id) || selection.item;
+                  const parentUnit = units.find((u) => u.id === liveNode.unit_id);
+                  const explicitLocked = isRecordLocked(liveNode.is_locked);
+                  const unitLocked = isRecordLocked(parentUnit?.is_locked);
+                  const effectiveLocked = explicitLocked || unitLocked;
+                  const summary = healthAudit.nodeAudits[selection.item.id];
+                  const isComp = summary?.status === 'complete';
+                  return (
+                  <div className="grid grid-cols-2 gap-5 mb-6">
+                    <div
+                      className={`col-span-2 p-3.5 rounded-xl border text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                        effectiveLocked
+                          ? 'bg-slate-50 border-slate-300 text-slate-800'
+                          : isComp
+                          ? 'bg-emerald-50/40 border-emerald-200 text-slate-800'
+                          : 'bg-amber-50/40 border-amber-200 text-slate-800'
+                      }`}
+                    >
+                      <div className="flex items-start gap-2.5">
+                        {effectiveLocked ? (
+                          <Lock size={15} className="text-slate-900 shrink-0 mt-0.5" />
+                        ) : isComp ? (
+                          <CheckCircle2 size={15} className="text-emerald-600 shrink-0 mt-0.5" />
+                        ) : (
+                          <AlertTriangle size={15} className="text-amber-600 shrink-0 mt-0.5" />
+                        )}
+                        <div>
+                          <div className="font-medium text-slate-900">
+                            {isComp
+                              ? 'Live to App Users (Complete Node)'
+                              : 'Hidden from App Users (Incomplete Staging Node)'}
+                            {effectiveLocked
+                              ? explicitLocked
+                                ? ' • Locked by Admin'
+                                : ` • Protected by Locked Unit "${parentUnit?.title}"`
+                              : ''}
+                          </div>
+                          <div className="text-[11px] text-slate-500 mt-0.5">
+                            {effectiveLocked
+                              ? 'Audit & Auto-Pack and PDF Auto-Fit cannot change this node. Manual editing of title, lessons, and questions remains available.'
+                              : isComp
+                              ? 'Complete 5×25 nodes are automatically preserved during Audit & Auto-Pack, while manual edits stay fully enabled.'
+                              : 'Visible in Admin Dashboard only until all 5 slots reach 25 matching questions and promote to Complete.'}
+                          </div>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleToggleNodeLock(liveNode)}
+                        disabled={actionLoading}
+                        className={`shrink-0 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                          explicitLocked
+                            ? 'bg-white border-slate-300 text-slate-800 hover:bg-slate-100'
+                            : 'bg-slate-900 border-slate-900 text-white hover:bg-slate-800'
+                        }`}
+                      >
+                        {explicitLocked ? 'Unlock node' : 'Lock node'}
+                      </button>
+                    </div>
+
                     <div>
-                      <label className="block text-sm font-medium text-gray-700 mb-2">
+                      <label className="block text-xs font-medium text-slate-700 mb-1.5">
                         Node Type
                       </label>
                       <select
@@ -3178,7 +3479,7 @@ Do you want to proceed?`,
                         onChange={(e) =>
                           setEditForm({ ...editForm, node_type: e.target.value })
                         }
-                        className="w-full border border-gray-300 rounded-lg px-3 py-2 bg-white text-gray-900 text-sm"
+                        className="w-full border border-slate-200 rounded-lg px-3 py-2 bg-white text-slate-900 text-xs focus:border-slate-400 outline-none"
                       >
                         <option value="complete">Complete Node (5×25 Multi-Subject)</option>
                         <option value="incomplete">Incomplete Node (In Progress)</option>
@@ -3189,7 +3490,7 @@ Do you want to proceed?`,
                       </select>
                     </div>
                     <div>
-                      <label className="block text-sm font-medium text-gray-700 mb-2">
+                      <label className="block text-xs font-medium text-slate-700 mb-1.5">
                         Animation Preset
                       </label>
                       <select
@@ -3197,7 +3498,7 @@ Do you want to proceed?`,
                         onChange={(e) =>
                           setEditForm({ ...editForm, animation_preset: e.target.value })
                         }
-                        className="w-full border border-gray-300 rounded-lg px-3 py-2 bg-white text-gray-900 text-sm"
+                        className="w-full border border-slate-200 rounded-lg px-3 py-2 bg-white text-slate-900 text-xs focus:border-slate-400 outline-none"
                       >
                         <option value="heartbeat">Heartbeat</option>
                         <option value="bounce">Bounce</option>
@@ -3206,7 +3507,7 @@ Do you want to proceed?`,
                       </select>
                     </div>
                     <div className="col-span-2">
-                      <label className="block text-sm font-medium text-gray-700 mb-2">
+                      <label className="block text-xs font-medium text-slate-700 mb-1.5">
                         Internal Notes
                       </label>
                       <textarea
@@ -3214,52 +3515,50 @@ Do you want to proceed?`,
                         onChange={(e) =>
                           setEditForm({ ...editForm, info_note: e.target.value })
                         }
-                        className="w-full border border-gray-300 rounded-lg px-3 py-2 h-20 text-gray-900 resize-none text-sm"
+                        className="w-full border border-slate-200 rounded-lg px-3 py-2 h-20 text-slate-900 bg-white resize-none text-xs focus:border-slate-400 outline-none"
                         placeholder="Internal notes about this node..."
                       />
                     </div>
 
                     {/* 5-LESSON MULTI-SUBJECT COMPLETION STATUS CARD */}
                     {(() => {
-                      const summary = healthAudit.nodeAudits[selection.item.id];
                       if (!summary || summary.status === 'special') return null;
-                      const isComp = summary.status === 'complete';
                       return (
                         <div
                           className={`col-span-2 p-4 rounded-xl border ${
                             isComp
-                              ? 'bg-emerald-50/70 border-emerald-200'
-                              : 'bg-amber-50/70 border-amber-200'
+                              ? 'bg-emerald-50/50 border-emerald-200'
+                              : 'bg-amber-50/50 border-amber-200'
                           }`}
                         >
                           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-3">
                             <div className="flex items-center gap-2">
                               {isComp ? (
-                                <CheckCircle2 size={16} className="text-emerald-600 shrink-0" />
+                                <CheckCircle2 size={15} className="text-emerald-600 shrink-0" />
                               ) : (
-                                <AlertTriangle size={16} className="text-amber-600 shrink-0" />
+                                <AlertTriangle size={15} className="text-amber-600 shrink-0" />
                               )}
                               <div>
-                                <div className="text-xs font-bold text-slate-900">
+                                <div className="text-xs font-semibold text-slate-900">
                                   {isComp
                                     ? 'Complete Multi-Subject Node (5/5 Lessons Ready)'
-                                    : `Incomplete Node (${summary.validQuestions}/${summary.targetQuestions} Qs)`}
+                                    : `Incomplete Staging Node (${summary.validQuestions}/${summary.targetQuestions} Qs)`}
                                 </div>
                                 <div className="text-[11px] text-slate-600">
                                   {isComp
                                     ? 'All 4 subjects + Mixed Boss Mix verified at 25 Qs per lesson.'
-                                    : 'Automatically promotes to Complete Node as soon as all 5 lessons reach 25 verified Qs.'}
+                                    : 'Hidden from app users until all 5 lessons reach 25 verified Qs.'}
                                 </div>
                               </div>
                             </div>
                             <span
-                              className={`text-[11px] font-bold px-2.5 py-1 rounded-full border shrink-0 ${
+                              className={`text-[11px] font-semibold px-2.5 py-0.5 rounded-full border shrink-0 ${
                                 isComp
-                                  ? 'bg-emerald-600 text-white border-emerald-700'
-                                  : 'bg-amber-100 text-amber-900 border-amber-300'
+                                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                  : 'bg-amber-50 text-amber-800 border-amber-200'
                               }`}
                             >
-                              {isComp ? 'COMPLETE' : `${summary.fullSlotsCount}/5 SLOTS FULL`}
+                              {isComp ? 'Complete' : `${summary.fullSlotsCount}/5 Slots Full`}
                             </span>
                           </div>
                           <div className="grid grid-cols-1 sm:grid-cols-5 gap-2">
@@ -3268,18 +3567,18 @@ Do you want to proceed?`,
                                 key={slot.orderIndex}
                                 className={`p-2 rounded-lg border text-[11px] ${
                                   slot.isFull
-                                    ? 'bg-white border-emerald-300 text-emerald-900'
+                                    ? 'bg-white border-emerald-200 text-emerald-900'
                                     : slot.count > 0
-                                    ? 'bg-white border-amber-300 text-amber-950'
+                                    ? 'bg-white border-amber-200 text-amber-950'
                                     : 'bg-slate-50 border-slate-200 text-slate-500'
                                 }`}
                               >
-                                <div className="font-bold truncate">L{slot.orderIndex}: {slot.shortTag}</div>
-                                <div className="font-mono mt-0.5">
+                                <div className="font-medium truncate">L{slot.orderIndex}: {slot.shortTag}</div>
+                                <div className="font-mono mt-0.5 text-slate-700">
                                   {slot.matchingSubjectCount}/{slot.target} Qs
                                 </div>
                                 {slot.foreignSubjectCount > 0 && (
-                                  <div className="text-[10px] text-rose-600 font-semibold mt-0.5">
+                                  <div className="text-[10px] text-rose-600 font-medium mt-0.5">
                                     {slot.foreignSubjectCount} off-subject
                                   </div>
                                 )}
@@ -3300,85 +3599,80 @@ Do you want to proceed?`,
                         <div
                           className={`col-span-2 p-4 rounded-xl border ${
                             isOverLimit
-                              ? 'bg-rose-50 border-rose-200'
-                              : 'bg-gray-50 border-gray-200'
+                              ? 'bg-rose-50/70 border-rose-200'
+                              : 'bg-slate-50 border-slate-200'
                           }`}
                         >
                           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                             <div>
-                              <div className="text-xs font-bold flex items-center gap-1.5">
+                              <div className="text-xs font-semibold flex items-center gap-1.5">
                                 {isOverLimit ? (
                                   <>
-                                    <AlertTriangle size={16} className="text-rose-600" />
-                                    <span className="text-rose-900 font-extrabold">
-                                      Over Limit: {currentNodeLessons.length} Lessons Found (Limit is 5 per Node)
+                                    <AlertTriangle size={15} className="text-rose-600" />
+                                    <span className="text-rose-900">
+                                      Over Limit: {currentNodeLessons.length} Lessons (Limit is 5)
                                     </span>
                                   </>
                                 ) : (
                                   <>
-                                    <Sparkles size={16} className="text-indigo-600" />
-                                    <span className="text-gray-900">
-                                      Node Lessons Capacity ({currentNodeLessons.length}/5 Lessons)
+                                    <Split size={14} className="text-slate-600" />
+                                    <span className="text-slate-900">
+                                      Lesson Capacity ({currentNodeLessons.length}/5)
                                     </span>
                                   </>
                                 )}
                               </div>
                               <p
                                 className={`text-[11px] mt-1 ${
-                                  isOverLimit ? 'text-rose-700' : 'text-gray-500'
+                                  isOverLimit ? 'text-rose-700' : 'text-slate-500'
                                 }`}
                               >
                                 {isOverLimit
-                                  ? `This node exceeds the 5-lesson limit by ${
-                                      currentNodeLessons.length - 5
-                                    } lessons. Auto-Cascade will keep the first 5 lessons here and automatically split the rest into ${Math.ceil(
-                                      (currentNodeLessons.length - 5) / 5
-                                    )} new nodes across units (max 8 nodes per unit).`
-                                  : 'Auto-Cascade splits lessons exceeding the 5-lesson limit across units automatically.'}
+                                  ? `Exceeds 5-lesson limit by ${currentNodeLessons.length - 5}. Auto-Cascade moves excess into new nodes.`
+                                  : 'Splits excess lessons into new nodes if count exceeds 5 per node.'}
                               </p>
                             </div>
-                            <div className="flex items-center gap-2 shrink-0">
-                              <button
-                                type="button"
-                                onClick={() => handleAutoCascadeNode(selection.item.id)}
-                                disabled={actionLoading}
-                                className={`px-4 py-2 text-xs font-bold rounded-lg flex items-center gap-1.5 shadow-sm transition-all ${
-                                  isOverLimit
-                                    ? 'bg-rose-600 hover:bg-rose-700 text-white shadow-rose-200'
-                                    : 'bg-white hover:bg-indigo-50 text-indigo-700 border border-indigo-200'
-                                }`}
-                              >
-                                <Split size={14} />
-                                Auto-Cascade / Split Node
-                              </button>
-                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handleAutoCascadeNode(selection.item.id)}
+                              disabled={actionLoading || effectiveLocked}
+                              className={`shrink-0 px-3.5 py-1.5 text-xs font-medium rounded-lg flex items-center gap-1.5 transition-colors disabled:opacity-50 ${
+                                isOverLimit
+                                  ? 'bg-rose-600 hover:bg-rose-700 text-white'
+                                  : 'bg-white hover:bg-slate-100 text-slate-700 border border-slate-200'
+                              }`}
+                            >
+                              <Split size={13} />
+                              {effectiveLocked ? 'Locked' : 'Auto-Cascade'}
+                            </button>
                           </div>
                         </div>
                       );
                     })()}
 
                     {/* Quick Deterministic Multi-Subject Pack Card for this node */}
-                    <div className="col-span-2 pt-4 mt-2 border-t border-gray-100 bg-gray-50/80 p-4 rounded-xl border border-gray-200">
+                    <div className="col-span-2 bg-slate-50 p-4 rounded-xl border border-slate-200">
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                         <div>
-                          <div className="text-xs font-bold text-gray-800 flex items-center gap-1.5">
-                            <Sparkles size={14} className="text-indigo-600" />
-                            Auto-Pack this Node (5×25 Multi-Subject, Easy → Hard)
+                          <div className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                            <Sparkles size={14} className="text-slate-600" />
+                            Auto-Pack this Node (5×25 Multi-Subject)
                           </div>
-                          <p className="text-[11px] text-gray-500 mt-0.5">
-                            Packs L1 Marathi, L2 GK, L3 Maths, L4 Reasoning &amp; L5 Mixed Boss (25 Qs each), promotes to Complete if 5/5 full, and removes empty 0-Q slots.
+                          <p className="text-[11px] text-slate-500 mt-0.5">
+                            {effectiveLocked
+                              ? 'Unlock this node/unit first if you want Auto-Pack to reorganize it.'
+                              : 'Sorts questions Easy → Hard into L1 Marathi, L2 GK, L3 Maths, L4 Reasoning & L5 Mixed Boss.'}
                           </p>
                         </div>
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => handleRebalanceNode(selection.item.id)}
-                            disabled={actionLoading}
-                            className="px-3.5 py-1.5 text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg shadow-xs transition-colors"
-                          >
-                            Pack 5×25 Multi-Subject
-                          </button>
-                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleRebalanceNode(selection.item.id)}
+                          disabled={actionLoading || effectiveLocked}
+                          className="shrink-0 px-3.5 py-1.5 text-xs font-medium bg-slate-900 hover:bg-slate-800 text-white rounded-lg transition-colors disabled:opacity-50 inline-flex items-center gap-1.5"
+                        >
+                          {effectiveLocked && <Lock size={12} />}
+                          {effectiveLocked ? 'Locked' : 'Pack 5×25 Multi-Subject'}
+                        </button>
                       </div>
                     </div>
 
@@ -3395,15 +3689,15 @@ Do you want to proceed?`,
                       ).length;
 
                       return (
-                        <div className="col-span-2 pt-2 space-y-3">
-                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-gray-100/70 p-3 rounded-xl border border-gray-200">
+                        <div className="col-span-2 pt-1 space-y-2.5">
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-slate-50 p-3 rounded-xl border border-slate-200">
                             <div className="flex items-center gap-2">
-                              <span className="text-xs font-bold text-gray-800">
+                              <span className="text-xs font-semibold text-slate-800">
                                 Lessons in this Node ({currentNodeLessons.length})
                               </span>
                               {selectedCount > 0 && (
-                                <span className="text-[11px] bg-indigo-600 text-white font-bold px-2 py-0.5 rounded-full">
-                                  {selectedCount} Selected
+                                <span className="text-[11px] bg-slate-900 text-white font-medium px-2 py-0.5 rounded-full">
+                                  {selectedCount} selected
                                 </span>
                               )}
                             </div>
@@ -3417,8 +3711,7 @@ Do you want to proceed?`,
                                     );
                                     setSelectedLessonIds(excess);
                                   }}
-                                  className="text-[11px] font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 px-2.5 py-1 rounded-lg transition-colors"
-                                  title="Select lessons 6 and onwards that exceed the 5-lesson limit"
+                                  className="text-[11px] font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 px-2.5 py-1 rounded-lg transition-colors"
                                 >
                                   Select Excess ({currentNodeLessons.length - 5})
                                 </button>
@@ -3434,7 +3727,7 @@ Do you want to proceed?`,
                                     );
                                   }
                                 }}
-                                className="text-[11px] font-semibold text-gray-700 hover:text-indigo-600 transition-colors"
+                                className="text-[11px] font-medium text-slate-600 hover:text-slate-900 transition-colors"
                               >
                                 {selectedCount === currentNodeLessons.length
                                   ? 'Deselect All'
@@ -3454,7 +3747,7 @@ Do you want to proceed?`,
                                       `${chosenIds.length} Selected Lessons`
                                     );
                                   }}
-                                  className="px-3 py-1 bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-bold rounded-lg shadow-xs flex items-center gap-1 transition-colors"
+                                  className="px-3 py-1 bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-medium rounded-lg flex items-center gap-1 transition-colors"
                                 >
                                   <ArrowRightLeft size={12} />
                                   Move Selected ({selectedCount})
@@ -3476,8 +3769,8 @@ Do you want to proceed?`,
                                         ? 'bg-rose-50 border-rose-300 text-rose-900 font-medium'
                                         : 'bg-rose-50/40 border-rose-200 text-rose-800'
                                       : isChecked
-                                      ? 'bg-indigo-50 border-indigo-300 text-indigo-900 font-medium'
-                                      : 'bg-white border-gray-200 text-gray-700'
+                                      ? 'bg-slate-100 border-slate-300 text-slate-900 font-medium'
+                                      : 'bg-white border-slate-200 text-slate-700'
                                   }`}
                                 >
                                   <div className="flex items-center gap-2.5 truncate">
@@ -3489,30 +3782,28 @@ Do you want to proceed?`,
                                         next.has(l.id) ? next.delete(l.id) : next.add(l.id);
                                         setSelectedLessonIds(next);
                                       }}
-                                      className="rounded text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                                      className="rounded border-slate-300 text-slate-900 cursor-pointer"
                                     />
-                                    <span className="font-mono text-[10px] text-gray-400">
+                                    <span className="font-mono text-[10px] text-slate-400">
                                       #{idx + 1}
                                     </span>
                                     <span className="truncate">{l.title}</span>
                                     {isExcess && (
-                                      <span className="text-[9px] font-extrabold bg-rose-200 text-rose-800 px-1.5 py-0.5 rounded">
+                                      <span className="text-[9px] font-semibold bg-rose-100 text-rose-800 px-1.5 py-0.5 rounded">
                                         EXCESS
                                       </span>
                                     )}
                                   </div>
-                                  <div className="flex items-center gap-1 shrink-0">
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        openMoveModal('lesson', l.id, selection.item.id, l.title)
-                                      }
-                                      className="text-gray-400 hover:text-indigo-600 p-1 rounded"
-                                      title="Move this lesson"
-                                    >
-                                      <ArrowRightLeft size={12} />
-                                    </button>
-                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      openMoveModal('lesson', l.id, selection.item.id, l.title)
+                                    }
+                                    className="text-slate-400 hover:text-slate-900 p-1 rounded shrink-0"
+                                    title="Move this lesson"
+                                  >
+                                    <ArrowRightLeft size={12} />
+                                  </button>
                                 </div>
                               );
                             })}
@@ -3521,19 +3812,20 @@ Do you want to proceed?`,
                       );
                     })()}
                   </div>
-                )}
+                  );
+                })()}
 
                 {/* Lesson Questions View */}
                 {selection.type === 'lesson' && (
                   <div>
                     {/* Action Bar */}
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-6 bg-gray-50 p-4 rounded-xl border border-gray-200">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-5 bg-slate-50 p-4 rounded-xl border border-slate-200">
                       <div>
-                        <h3 className="text-base font-bold text-gray-900 flex items-center gap-2">
-                          <BookOpen size={18} className="text-indigo-600" />
+                        <h3 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+                          <BookOpen size={16} className="text-slate-600" />
                           Lesson Questions
                         </h3>
-                        <p className="text-xs text-gray-500 mt-0.5">
+                        <p className="text-xs text-slate-500 mt-0.5">
                           {lessonQuestions.length} questions attached to this lesson.
                         </p>
                       </div>
@@ -3543,17 +3835,17 @@ Do you want to proceed?`,
                             setImportLessonId(selection.item.id);
                             lessonFileInputRef.current?.click();
                           }}
-                          className="bg-white border border-gray-300 text-gray-700 hover:bg-gray-50 px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors shadow-sm"
+                          className="bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors"
                           title="Import CSV questions directly into this lesson with anti-duplicate detection"
                         >
-                          <Upload size={14} className="text-emerald-600" />
+                          <Upload size={13} className="text-slate-500" />
                           Import CSV into Lesson
                         </button>
                         <button
                           onClick={() => openModal('question', selection.item.id)}
-                          className="bg-indigo-600 text-white hover:bg-indigo-700 px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors shadow-sm"
+                          className="bg-slate-900 text-white hover:bg-slate-800 px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors"
                         >
-                          <Plus size={14} />
+                          <Plus size={13} />
                           Add Question
                         </button>
                       </div>
@@ -3562,87 +3854,89 @@ Do you want to proceed?`,
                     {/* Questions List */}
                     {loadingQuestions ? (
                       <div className="flex justify-center p-12">
-                        <Loader2 className="animate-spin text-indigo-600 w-8 h-8" />
+                        <Loader2 className="animate-spin text-slate-600 w-6 h-6" />
                       </div>
                     ) : lessonQuestions.length === 0 ? (
-                      <div className="text-center py-12 border-2 border-dashed border-gray-200 rounded-xl bg-gray-50">
-                        <Target size={36} className="mx-auto text-gray-300 mb-2" />
-                        <p className="text-gray-600 font-medium text-sm">No questions in this lesson yet.</p>
-                        <p className="text-xs text-gray-400 mt-1">
-                          Add questions manually or use "Import CSV into Lesson".
+                      <div className="text-center py-12 border border-dashed border-slate-300 rounded-xl bg-slate-50">
+                        <Target size={32} className="mx-auto text-slate-300 mb-2" />
+                        <p className="text-slate-700 font-medium text-sm">No questions in this lesson yet.</p>
+                        <p className="text-xs text-slate-400 mt-1">
+                          Add questions manually or use &quot;Import CSV into Lesson&quot;.
                         </p>
                       </div>
                     ) : (
-                      <div className="space-y-4">
+                      <div className="space-y-3">
                         {lessonQuestions.map((q, idx) => {
                           const opts = q.content?.options || [];
                           const correctOpt = q.correct_answer;
                           return (
                             <div
                               key={q.id}
-                              className="bg-white border border-gray-200 rounded-xl p-4 shadow-sm hover:border-indigo-200 transition-colors relative group"
+                              className="bg-white border border-slate-200 rounded-xl p-4 hover:border-slate-300 transition-colors relative group"
                             >
-                              <div className="absolute top-3 right-3 flex items-center gap-1.5 opacity-80 group-hover:opacity-100 transition-opacity">
-                                <button
-                                  onClick={() =>
-                                    handleCopyQuestionPrompt(
-                                      q.id,
-                                      q.content?.text || '',
-                                      q.content?.options || [],
-                                      q.correct_answer || '',
-                                      q.content?.explanation
-                                    )
-                                  }
-                                  className="text-gray-500 hover:text-indigo-600 p-1.5 bg-white rounded-md shadow-sm border border-gray-200 hover:border-indigo-300 transition-colors"
-                                  title="Copy Question & AI Prompt"
-                                >
-                                  {copiedQuestionId === q.id ? (
-                                    <Check size={15} className="text-emerald-600" />
-                                  ) : (
-                                    <Copy size={15} />
-                                  )}
-                                </button>
-                                <button
-                                  onClick={() => openEditQuestionModal(q)}
-                                  className="text-gray-500 hover:text-indigo-600 p-1.5 bg-white rounded-md shadow-sm border border-gray-200 hover:border-indigo-300 transition-colors"
-                                  title="Edit"
-                                >
-                                  <Edit size={15} />
-                                </button>
-                                <button
-                                  onClick={() => handleDeleteQuestion(q.id)}
-                                  className="text-gray-500 hover:text-red-500 p-1.5 bg-white rounded-md shadow-sm border border-gray-200 hover:border-red-300 transition-colors"
-                                  title="Delete"
-                                >
-                                  <Trash2 size={15} />
-                                </button>
-                              </div>
-
-                              <div className="flex items-start gap-2.5 mb-3 pr-16">
-                                <div className="bg-indigo-100 text-indigo-700 font-bold rounded-full w-6 h-6 flex items-center justify-center shrink-0 text-xs mt-0.5">
-                                  {idx + 1}
-                                </div>
-                                <div className="flex-1 space-y-1">
-                                  <div className="flex flex-wrap items-center gap-1.5">
-                                    {q.display_id && (
-                                      <span className="font-mono text-[10px] px-1.5 py-0.5 bg-slate-100 text-slate-700 border border-slate-200 rounded">
-                                        #{q.display_id}
-                                      </span>
-                                    )}
-                                    {q.content?.difficulty_level && (
-                                      <span className="text-[10px] font-medium px-1.5 py-0.5 bg-slate-100 text-slate-700 rounded">
-                                        L{q.content.difficulty_level}
-                                      </span>
-                                    )}
-                                    {q.content?.subject_tag && (
-                                      <span className="text-[10px] px-1.5 py-0.5 bg-slate-100 text-slate-600 rounded">
-                                        {q.content.subject_tag}
-                                      </span>
-                                    )}
+                              <div className="flex items-start justify-between gap-3 mb-3">
+                                <div className="flex items-start gap-2.5 flex-1 min-w-0">
+                                  <div className="bg-slate-100 text-slate-700 border border-slate-200 font-mono font-semibold rounded-md w-6 h-6 flex items-center justify-center shrink-0 text-xs mt-0.5">
+                                    {idx + 1}
                                   </div>
-                                  <p className="font-semibold text-gray-900 text-base leading-snug">
-                                    {q.content?.text || 'Untitled Question'}
-                                  </p>
+                                  <div className="flex-1 min-w-0 space-y-1">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      {q.display_id && (
+                                        <span className="font-mono text-[10px] px-1.5 py-0.5 bg-slate-100 text-slate-700 border border-slate-200 rounded">
+                                          #{q.display_id}
+                                        </span>
+                                      )}
+                                      {q.content?.difficulty_level && (
+                                        <span className="text-[10px] font-medium px-1.5 py-0.5 bg-slate-100 text-slate-700 rounded">
+                                          L{q.content.difficulty_level}
+                                        </span>
+                                      )}
+                                      {q.content?.subject_tag && (
+                                        <span className="text-[10px] px-1.5 py-0.5 bg-slate-100 text-slate-600 rounded">
+                                          {q.content.subject_tag}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <p className="font-medium text-slate-900 text-sm leading-snug">
+                                      {q.content?.text || 'Untitled Question'}
+                                    </p>
+                                  </div>
+                                </div>
+
+                                <div className="flex items-center gap-1 shrink-0">
+                                  <button
+                                    onClick={() =>
+                                      handleCopyQuestionPrompt(
+                                        q.id,
+                                        q.content?.text || '',
+                                        q.content?.options || [],
+                                        q.correct_answer || '',
+                                        q.content?.explanation
+                                      )
+                                    }
+                                    className="text-slate-500 hover:text-slate-900 p-1.5 bg-white rounded-md border border-slate-200 hover:border-slate-300 transition-colors"
+                                    title="Copy Question & AI Prompt"
+                                  >
+                                    {copiedQuestionId === q.id ? (
+                                      <Check size={14} className="text-emerald-600" />
+                                    ) : (
+                                      <Copy size={14} />
+                                    )}
+                                  </button>
+                                  <button
+                                    onClick={() => openEditQuestionModal(q)}
+                                    className="text-slate-500 hover:text-slate-900 p-1.5 bg-white rounded-md border border-slate-200 hover:border-slate-300 transition-colors"
+                                    title="Edit"
+                                  >
+                                    <Edit size={14} />
+                                  </button>
+                                  <button
+                                    onClick={() => handleDeleteQuestion(q.id)}
+                                    className="text-slate-500 hover:text-rose-600 p-1.5 bg-white rounded-md border border-slate-200 hover:border-rose-300 transition-colors"
+                                    title="Delete"
+                                  >
+                                    <Trash2 size={14} />
+                                  </button>
                                 </div>
                               </div>
 
@@ -3653,17 +3947,17 @@ Do you want to proceed?`,
                                   return (
                                     <div
                                       key={i}
-                                      className={`p-2.5 rounded-lg text-xs flex items-center gap-2 border ${
+                                      className={`p-2 rounded-lg text-xs flex items-center gap-2 border ${
                                         isCorrect
                                           ? 'bg-emerald-50 border-emerald-300 text-emerald-900 font-medium'
-                                          : 'bg-gray-50 border-gray-100 text-gray-700'
+                                          : 'bg-slate-50/70 border-slate-200 text-slate-700'
                                       }`}
                                     >
                                       <span
-                                        className={`w-5 h-5 shrink-0 rounded-full flex items-center justify-center text-[10px] font-bold ${
+                                        className={`w-5 h-5 shrink-0 rounded-full flex items-center justify-center text-[10px] font-semibold ${
                                           isCorrect
                                             ? 'bg-emerald-600 text-white'
-                                            : 'bg-gray-200 text-gray-600'
+                                            : 'bg-slate-200 text-slate-600'
                                         }`}
                                       >
                                         {letter}
@@ -3683,16 +3977,16 @@ Do you want to proceed?`,
                               {(q.content?.explanation ||
                                 q.content?.pyq_year ||
                                 q.content?.district_tag) && (
-                                <div className="ml-8 bg-blue-50/70 border border-blue-100 rounded-lg p-2.5 text-xs text-blue-900">
+                                <div className="ml-8 bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-700">
                                   {q.content.explanation && (
                                     <p className="mb-1">
-                                      <span className="font-semibold text-blue-800">
+                                      <span className="font-semibold text-slate-900">
                                         Explanation:{' '}
                                       </span>
                                       {q.content.explanation}
                                     </p>
                                   )}
-                                  <div className="flex gap-3 text-[11px] font-medium text-blue-700/80">
+                                  <div className="flex gap-3 text-[11px] font-medium text-slate-500">
                                     {q.content.pyq_year && <span>PYQ: {q.content.pyq_year}</span>}
                                     {q.content.district_tag && (
                                       <span>District: {q.content.district_tag}</span>
@@ -3717,50 +4011,50 @@ Do you want to proceed?`,
       {/* --- PRE-FLIGHT CSV STAGING & ANTI-DUPLICATE RESOLUTION MODAL --- */}
       {/* ========================================================================= */}
       {showStagingModal && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50 p-4">
-          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden animate-in fade-in zoom-in-95 duration-200">
+        <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center z-50 p-4">
+          <div className="bg-white rounded-xl shadow-xl w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden border border-slate-200 animate-in fade-in zoom-in-95 duration-150">
             {/* Modal Header */}
-            <div className="px-6 py-4 border-b border-gray-100 bg-gray-50 flex items-center justify-between shrink-0">
+            <div className="px-6 py-4 border-b border-slate-200 bg-slate-50/80 flex items-center justify-between shrink-0">
               <div>
-                <h3 className="text-xl font-bold text-gray-900 flex items-center gap-2">
-                  <Sparkles className="text-emerald-600" size={20} />
+                <h3 className="text-lg font-semibold text-slate-900 flex items-center gap-2">
+                  <Sparkles className="text-slate-700" size={18} />
                   {isMegaCurriculum
                     ? 'Automated Curriculum Pre-Flight Review'
                     : 'Lesson Questions Pre-Flight Review'}
                 </h3>
-                <p className="text-xs text-gray-500 mt-0.5">
-                  Anti-duplicate scanner analyzed your CSV against all existing questions in the database.
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Anti-duplicate scanner analyzed your questions against all existing rows in Supabase (locked units/nodes stay untouched).
                 </p>
               </div>
               <button
                 onClick={() => setShowStagingModal(false)}
-                className="text-gray-400 hover:text-gray-600 bg-gray-100 hover:bg-gray-200 p-1.5 rounded-full transition-colors"
+                className="text-slate-400 hover:text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 p-1.5 rounded-lg transition-colors"
               >
-                <X size={18} />
+                <X size={16} />
               </button>
             </div>
 
             {/* Modal Summary KPI Cards */}
-            <div className="px-6 py-3 bg-white border-b border-gray-100 grid grid-cols-2 sm:grid-cols-5 gap-3 shrink-0">
-              <div className="p-3 bg-indigo-50/60 rounded-xl border border-indigo-100">
-                <div className="text-[11px] font-semibold text-indigo-700 uppercase">Total Staged</div>
-                <div className="text-xl font-extrabold text-indigo-900 mt-0.5">
+            <div className="px-6 py-3 bg-white border-b border-slate-200 grid grid-cols-2 sm:grid-cols-5 gap-3 shrink-0">
+              <div className="p-3 bg-slate-50 rounded-xl border border-slate-200">
+                <div className="text-[11px] font-medium text-slate-500 uppercase">Total Staged</div>
+                <div className="text-lg font-semibold text-slate-900 mt-0.5">
                   {stagedRows.length} Qs
                 </div>
                 {hierarchyMode === 'auto_fit' && incrementalFitPlan && incrementalFitPlan.stats.reclaimedWaitingPool > 0 && (
-                  <div className="text-[10px] font-semibold text-indigo-700">
+                  <div className="text-[10px] font-medium text-slate-600">
                     +{incrementalFitPlan.stats.reclaimedWaitingPool} from Pool
                   </div>
                 )}
               </div>
-              <div className="p-3 bg-emerald-50/60 rounded-xl border border-emerald-100">
-                <div className="text-[11px] font-semibold text-emerald-700 uppercase">
+              <div className="p-3 bg-emerald-50/50 rounded-xl border border-emerald-200">
+                <div className="text-[11px] font-medium text-emerald-700 uppercase">
                   {hierarchyMode === 'auto_fit' ? 'Slotted Live' : 'Ready (25 Qs/Lesson)'}
                 </div>
-                <div className="text-xl font-extrabold text-emerald-900 mt-0.5">
+                <div className="text-lg font-semibold text-emerald-900 mt-0.5">
                   {hierarchyPreviewStats.questionsCount}
                 </div>
-                <div className="text-[10px] font-semibold text-emerald-700">
+                <div className="text-[10px] font-medium text-emerald-700">
                   {hierarchyMode === 'auto_fit' && incrementalFitPlan
                     ? `${incrementalFitPlan.stats.toppedUpLessonsCount} top-up • ${incrementalFitPlan.stats.createdLessonsCount} new`
                     : `${hierarchyPreviewStats.lessonsCount} full lessons`}
@@ -3770,28 +4064,28 @@ Do you want to proceed?`,
                 className={`p-3 rounded-xl border ${
                   hierarchyPreviewStats.abortedQuestionsCount > 0
                     ? hierarchyMode === 'auto_fit'
-                      ? 'bg-sky-50/70 border-sky-200'
-                      : 'bg-rose-50/70 border-rose-200'
-                    : 'bg-gray-50 border-gray-200'
+                      ? 'bg-amber-50/60 border-amber-200'
+                      : 'bg-rose-50/60 border-rose-200'
+                    : 'bg-slate-50 border-slate-200'
                 }`}
               >
                 <div
-                  className={`text-[11px] font-semibold uppercase ${
-                    hierarchyMode === 'auto_fit' ? 'text-sky-700' : 'text-rose-700'
+                  className={`text-[11px] font-medium uppercase ${
+                    hierarchyMode === 'auto_fit' ? 'text-amber-800' : 'text-rose-700'
                   }`}
                 >
                   {hierarchyMode === 'auto_fit' ? 'Waiting Pool' : 'Aborted Leftover'}
                 </div>
                 <div
-                  className={`text-xl font-extrabold mt-0.5 ${
-                    hierarchyMode === 'auto_fit' ? 'text-sky-900' : 'text-rose-900'
+                  className={`text-lg font-semibold mt-0.5 ${
+                    hierarchyMode === 'auto_fit' ? 'text-amber-950' : 'text-rose-900'
                   }`}
                 >
                   {hierarchyPreviewStats.abortedQuestionsCount}
                 </div>
                 <div
                   className={`text-[10px] font-medium ${
-                    hierarchyMode === 'auto_fit' ? 'text-sky-700' : 'text-rose-600'
+                    hierarchyMode === 'auto_fit' ? 'text-amber-800' : 'text-rose-600'
                   }`}
                 >
                   {hierarchyMode === 'auto_fit'
@@ -3801,23 +4095,23 @@ Do you want to proceed?`,
                     : '< 25 Qs (Incomplete lessons)'}
                 </div>
               </div>
-              <div className="p-3 bg-purple-50/60 rounded-xl border border-purple-100">
-                <div className="text-[11px] font-semibold text-purple-700 uppercase">
+              <div className="p-3 bg-slate-50 rounded-xl border border-slate-200">
+                <div className="text-[11px] font-medium text-slate-500 uppercase">
                   {hierarchyMode === 'auto_fit' ? 'New Expansion' : 'Hierarchy to Build'}
                 </div>
-                <div className="text-xs font-semibold text-purple-900 mt-1">
+                <div className="text-xs font-medium text-slate-900 mt-1">
                   {hierarchyPreviewStats.unitsCount} Units • {hierarchyPreviewStats.nodesCount} Nodes • {hierarchyPreviewStats.lessonsCount} Lessons
                 </div>
               </div>
-              <div className={`p-3 rounded-xl border ${answerDistributionStats.isSkewed ? 'bg-rose-50/80 border-rose-200' : 'bg-blue-50/60 border-blue-100'}`}>
-                <div className={`text-[11px] font-semibold uppercase ${answerDistributionStats.isSkewed ? 'text-rose-700' : 'text-blue-700'}`}>
+              <div className={`p-3 rounded-xl border ${answerDistributionStats.isSkewed ? 'bg-rose-50/70 border-rose-200' : 'bg-slate-50 border-slate-200'}`}>
+                <div className={`text-[11px] font-medium uppercase ${answerDistributionStats.isSkewed ? 'text-rose-700' : 'text-slate-500'}`}>
                   Answer Balance
                 </div>
-                <div className="text-xs font-semibold mt-1 flex flex-wrap gap-1 font-mono">
-                  <span className={answerDistributionStats.percentages.A >= 70 ? 'text-rose-600 font-extrabold' : 'text-gray-700'}>A:{answerDistributionStats.percentages.A}%</span>
-                  <span className={answerDistributionStats.percentages.B >= 70 ? 'text-rose-600 font-extrabold' : 'text-gray-700'}>B:{answerDistributionStats.percentages.B}%</span>
-                  <span className={answerDistributionStats.percentages.C >= 70 ? 'text-rose-600 font-extrabold' : 'text-gray-700'}>C:{answerDistributionStats.percentages.C}%</span>
-                  <span className={answerDistributionStats.percentages.D >= 70 ? 'text-rose-600 font-extrabold' : 'text-gray-700'}>D:{answerDistributionStats.percentages.D}%</span>
+                <div className="text-xs font-medium mt-1 flex flex-wrap gap-1 font-mono">
+                  <span className={answerDistributionStats.percentages.A >= 70 ? 'text-rose-600 font-semibold' : 'text-slate-700'}>A:{answerDistributionStats.percentages.A}%</span>
+                  <span className={answerDistributionStats.percentages.B >= 70 ? 'text-rose-600 font-semibold' : 'text-slate-700'}>B:{answerDistributionStats.percentages.B}%</span>
+                  <span className={answerDistributionStats.percentages.C >= 70 ? 'text-rose-600 font-semibold' : 'text-slate-700'}>C:{answerDistributionStats.percentages.C}%</span>
+                  <span className={answerDistributionStats.percentages.D >= 70 ? 'text-rose-600 font-semibold' : 'text-slate-700'}>D:{answerDistributionStats.percentages.D}%</span>
                 </div>
               </div>
             </div>
@@ -3827,18 +4121,18 @@ Do you want to proceed?`,
               <div className="mx-6 mt-3 p-3.5 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-900 flex items-start gap-3">
                 <AlertTriangle className="text-rose-600 shrink-0 mt-0.5" size={18} />
                 <div className="space-y-1">
-                  <div className="font-bold text-rose-950">
+                  <div className="font-semibold text-rose-950">
                     Critical Answer Skew Detected: {answerDistributionStats.maxSkewOption} accounts for {answerDistributionStats.maxPct}% of questions!
                   </div>
                   <p className="text-rose-800 text-[11px] leading-relaxed">
-                    Most questions in this CSV resolve to <strong>{answerDistributionStats.maxSkewOption}</strong>. This indicates the CSV was scraped or generated with a default answer placeholder. Please verify answers before building the curriculum.
+                    Most questions in this CSV resolve to <strong>{answerDistributionStats.maxSkewOption}</strong>. Verify answers before building the curriculum.
                   </p>
                   <div className="flex items-center gap-2 pt-1 font-mono text-[11px]">
-                    <span className="px-2 py-0.5 bg-rose-100 rounded text-rose-800 font-semibold">A: {answerDistributionStats.percentages.A}%</span>
-                    <span className="px-2 py-0.5 bg-rose-100 rounded text-rose-800 font-semibold">B: {answerDistributionStats.percentages.B}%</span>
-                    <span className="px-2 py-0.5 bg-rose-100 rounded text-rose-800 font-semibold">C: {answerDistributionStats.percentages.C}%</span>
-                    <span className="px-2 py-0.5 bg-rose-100 rounded text-rose-800 font-semibold">D: {answerDistributionStats.percentages.D}%</span>
-                    <label className="inline-flex items-center gap-1.5 bg-white px-2.5 py-1 rounded-lg border border-indigo-200 text-[11px] font-medium text-slate-700 cursor-pointer">
+                    <span className="px-2 py-0.5 bg-rose-100 rounded text-rose-800 font-medium">A: {answerDistributionStats.percentages.A}%</span>
+                    <span className="px-2 py-0.5 bg-rose-100 rounded text-rose-800 font-medium">B: {answerDistributionStats.percentages.B}%</span>
+                    <span className="px-2 py-0.5 bg-rose-100 rounded text-rose-800 font-medium">C: {answerDistributionStats.percentages.C}%</span>
+                    <span className="px-2 py-0.5 bg-rose-100 rounded text-rose-800 font-medium">D: {answerDistributionStats.percentages.D}%</span>
+                    <label className="inline-flex items-center gap-1.5 bg-white px-2.5 py-1 rounded-lg border border-slate-200 text-[11px] font-medium text-slate-700 cursor-pointer">
                       <input
                         type="checkbox"
                         checked={allowPartialFinalLesson}
@@ -3854,15 +4148,15 @@ Do you want to proceed?`,
 
             {/* Auto-Fit & Lesson Allocation Configuration Bar */}
             {isMegaCurriculum && (
-              <div className="mx-6 mt-3 p-3.5 bg-gradient-to-r from-indigo-50/90 to-purple-50/90 border border-indigo-200 rounded-xl flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs">
+              <div className="mx-6 mt-3 p-3.5 bg-slate-50 border border-slate-200 rounded-xl flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs">
                 <div>
-                  <div className="font-bold text-indigo-950 flex items-center gap-1.5">
-                    <Sparkles size={15} className="text-indigo-600" />
+                  <div className="font-semibold text-slate-900 flex items-center gap-1.5">
+                    <Sparkles size={14} className="text-slate-700" />
                     Placement Strategy (8 Nodes/Unit • 5 Lessons/Node • 25 Qs/Lesson)
                   </div>
-                  <p className="text-indigo-700 text-[11px] mt-0.5">
+                  <p className="text-slate-500 text-[11px] mt-0.5">
                     {hierarchyMode === 'auto_fit'
-                      ? 'Deterministic Auto-Fit: fills matching <25-Q open lessons in Supabase first, adds missing lessons (up to 5/node), spills to new nodes (up to 8/unit), then creates overflow units.'
+                      ? 'Fills unlocked Incomplete lessons first (never modifies Complete or Locked items), then spills to new nodes and overflow units.'
                       : hierarchyMode === 'auto_partition'
                       ? 'Builds fresh 25-question lessons sorted Easy -> Hard inside CSV unit/node labels.'
                       : 'Uses exact lesson titles from CSV.'}
@@ -3870,14 +4164,14 @@ Do you want to proceed?`,
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  <div className="flex bg-white rounded-lg p-0.5 border border-indigo-200 shadow-xs">
+                  <div className="flex bg-white rounded-lg p-0.5 border border-slate-200">
                     <button
                       type="button"
                       onClick={() => setHierarchyMode('auto_fit')}
-                      className={`px-3 py-1 rounded-md text-xs font-semibold transition-all ${
+                      className={`px-3 py-1 rounded-md text-xs font-medium transition-colors ${
                         hierarchyMode === 'auto_fit'
-                          ? 'bg-emerald-600 text-white shadow-xs'
-                          : 'text-gray-600 hover:text-indigo-600'
+                          ? 'bg-slate-900 text-white'
+                          : 'text-slate-600 hover:text-slate-900'
                       }`}
                     >
                       Auto-Fit Live DB
@@ -3885,10 +4179,10 @@ Do you want to proceed?`,
                     <button
                       type="button"
                       onClick={() => setHierarchyMode('auto_partition')}
-                      className={`px-3 py-1 rounded-md text-xs font-semibold transition-all ${
+                      className={`px-3 py-1 rounded-md text-xs font-medium transition-colors ${
                         hierarchyMode === 'auto_partition'
-                          ? 'bg-indigo-600 text-white shadow-xs'
-                          : 'text-gray-600 hover:text-indigo-600'
+                          ? 'bg-slate-900 text-white'
+                          : 'text-slate-600 hover:text-slate-900'
                       }`}
                     >
                       Auto-Structure
@@ -3896,10 +4190,10 @@ Do you want to proceed?`,
                     <button
                       type="button"
                       onClick={() => setHierarchyMode('strict_csv')}
-                      className={`px-3 py-1 rounded-md text-xs font-semibold transition-all ${
+                      className={`px-3 py-1 rounded-md text-xs font-medium transition-colors ${
                         hierarchyMode === 'strict_csv'
-                          ? 'bg-indigo-600 text-white shadow-xs'
-                          : 'text-gray-600 hover:text-indigo-600'
+                          ? 'bg-slate-900 text-white'
+                          : 'text-slate-600 hover:text-slate-900'
                       }`}
                     >
                       Exact CSV
@@ -3907,7 +4201,7 @@ Do you want to proceed?`,
                   </div>
 
                   {hierarchyMode === 'auto_fit' && (
-                    <label className="inline-flex items-center gap-1.5 bg-white px-2.5 py-1.5 rounded-lg border border-indigo-200 text-[11px] font-medium text-slate-700 cursor-pointer">
+                    <label className="inline-flex items-center gap-1.5 bg-white px-2.5 py-1.5 rounded-lg border border-slate-200 text-[11px] font-medium text-slate-700 cursor-pointer">
                       <input
                         type="checkbox"
                         checked={holdIncompleteTail}
@@ -3919,17 +4213,17 @@ Do you want to proceed?`,
                   )}
 
                   {hierarchyMode === 'auto_partition' && (
-                    <div className="flex items-center gap-1 bg-white px-2 py-1 rounded-lg border border-indigo-200 shadow-xs">
-                      <span className="text-[11px] font-semibold text-gray-500 mr-1">Lessons/Node:</span>
+                    <div className="flex items-center gap-1 bg-white px-2 py-1 rounded-lg border border-slate-200">
+                      <span className="text-[11px] font-medium text-slate-500 mr-1">Lessons/Node:</span>
                       {[5, 6, 0].map((num) => (
                         <button
                           key={num}
                           type="button"
                           onClick={() => setLessonsPerNode(num)}
-                          className={`px-2.5 py-1 rounded flex items-center justify-center text-xs font-bold transition-all ${
+                          className={`px-2.5 py-1 rounded flex items-center justify-center text-xs font-medium transition-colors ${
                             lessonsPerNode === num
-                              ? 'bg-indigo-600 text-white shadow-xs'
-                              : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
+                              ? 'bg-slate-900 text-white'
+                              : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
                           }`}
                           title={num === 0 ? 'Build all available 25-question lessons' : `Target up to ${num} lessons of 25 questions each`}
                         >
@@ -3944,11 +4238,11 @@ Do you want to proceed?`,
 
             {/* Questions Consolidation Banner (for CSV Auto-Structure leftovers only) */}
             {isMegaCurriculum && hierarchyMode !== 'auto_fit' && (hierarchyPreviewStats.abortedQuestionsCount > 0 || hierarchyPreviewStats.questionsCount === 0) && (
-              <div className="mx-6 mt-3 p-4 bg-amber-50/90 border-2 border-amber-300 rounded-2xl shadow-sm text-xs space-y-3">
+              <div className="mx-6 mt-3 p-4 bg-amber-50/70 border border-amber-200 rounded-xl text-xs space-y-3">
                 <div className="flex items-start justify-between gap-3">
                   <div className="flex items-start gap-2.5">
-                    <div className="p-2 bg-amber-100 text-amber-800 rounded-xl shrink-0 mt-0.5">
-                      <AlertTriangle size={18} />
+                    <div className="p-2 bg-amber-100 text-amber-800 rounded-lg shrink-0 mt-0.5">
+                      <AlertTriangle size={16} />
                     </div>
                     <div>
                       <div className="font-semibold text-amber-950 text-sm">
@@ -3957,12 +4251,12 @@ Do you want to proceed?`,
                           : `${hierarchyPreviewStats.abortedQuestionsCount} leftover questions excluded`}
                       </div>
                       <p className="text-amber-800 mt-1 leading-relaxed">
-                        Prashnix enforces a strict <strong>25 questions per lesson</strong> rule. Questions are currently spread across micro-nodes with fewer than 25 questions each, so they cannot form complete lessons. Consolidate them below to form full 25-question lessons immediately.
+                        Prashnix enforces a strict <strong>25 questions per lesson</strong> rule. Consolidate them below to form full 25-question lessons immediately.
                       </p>
                     </div>
                   </div>
 
-                  <span className="shrink-0 text-[10px] font-medium px-2.5 py-1 bg-amber-200/90 text-amber-900 rounded font-mono">
+                  <span className="shrink-0 text-[10px] font-medium px-2.5 py-1 bg-amber-100 text-amber-900 rounded font-mono border border-amber-200">
                     Strict 25 Qs/Lesson
                   </span>
                 </div>
@@ -3976,7 +4270,7 @@ Do you want to proceed?`,
                       value={consolidateCustomTitle}
                       onChange={(e) => setConsolidateCustomTitle(e.target.value)}
                       placeholder={detectedExamTitle || 'उदा. SRPF गट २ पुणे पोलीस भरती पेपर २०२४'}
-                      className="px-3 py-1.5 bg-white border border-amber-300 rounded-lg text-xs font-medium text-gray-800 w-full max-w-sm focus:border-slate-400 outline-none"
+                      className="px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-medium text-slate-900 w-full max-w-sm focus:border-slate-400 outline-none"
                     />
                   </div>
 
@@ -3984,22 +4278,20 @@ Do you want to proceed?`,
                     <button
                       type="button"
                       onClick={() => handleConsolidateQuestions('unit')}
-                      className="px-3.5 py-2 bg-white hover:bg-amber-100 border border-amber-300 text-amber-900 rounded-lg font-medium text-xs transition-colors flex items-center gap-1.5"
-                      title="Combines questions within each subject unit into comprehensive 25-question lessons"
+                      className="px-3.5 py-1.5 bg-white hover:bg-amber-100 border border-amber-200 text-amber-900 rounded-lg font-medium text-xs transition-colors flex items-center gap-1.5"
                     >
-                      <Layers size={14} className="text-amber-700" />
+                      <Layers size={13} className="text-amber-700" />
                       Consolidate by unit
                     </button>
 
                     <button
                       type="button"
                       onClick={() => handleConsolidateQuestions('exam')}
-                      className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-lg font-medium text-xs transition-colors flex items-center gap-1.5"
-                      title="Merges all questions into 1 Exam Node (forms complete 25-question lessons)"
+                      className="px-3.5 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-lg font-medium text-xs transition-colors flex items-center gap-1.5"
                     >
-                      Consolidate into 1 exam node ({Math.floor(stagedRows.filter((r) => r.status !== 'skipped').length / 25)} lessons x 25 qs)
+                      Consolidate into 1 exam node ({Math.floor(stagedRows.filter((r) => r.status !== 'skipped').length / 25)} lessons × 25 Qs)
                     </button>
-                    <label className="inline-flex items-center gap-1.5 bg-white px-2.5 py-1 rounded-lg border border-indigo-200 text-[11px] font-medium text-slate-700 cursor-pointer">
+                    <label className="inline-flex items-center gap-1.5 bg-white px-2.5 py-1 rounded-lg border border-slate-200 text-[11px] font-medium text-slate-700 cursor-pointer">
                       <input
                         type="checkbox"
                         checked={allowPartialFinalLesson}
@@ -4014,21 +4306,21 @@ Do you want to proceed?`,
             )}
 
             {/* Modal Navigation Tabs */}
-            <div className="px-6 border-b border-gray-200 flex gap-4 shrink-0 bg-white">
+            <div className="px-6 border-b border-slate-200 flex gap-5 shrink-0 bg-white">
               <button
                 onClick={() => setStagingTab('duplicates')}
-                className={`py-3 text-sm font-semibold border-b-2 flex items-center gap-2 transition-colors ${
+                className={`py-3 text-xs font-medium border-b-2 flex items-center gap-1.5 transition-colors ${
                   stagingTab === 'duplicates'
-                    ? 'border-indigo-600 text-indigo-600'
-                    : 'border-transparent text-gray-500 hover:text-gray-700'
+                    ? 'border-slate-900 text-slate-900'
+                    : 'border-transparent text-slate-500 hover:text-slate-800'
                 }`}
               >
                 <AlertTriangle
-                  size={16}
+                  size={14}
                   className={
                     stagedRows.filter((r) => r.isDuplicate && r.status !== 'skipped').length > 0
                       ? 'text-amber-500'
-                      : 'text-gray-400'
+                      : 'text-slate-400'
                   }
                 />
                 Duplicate Conflicts (
@@ -4037,25 +4329,25 @@ Do you want to proceed?`,
 
               <button
                 onClick={() => setStagingTab('unique')}
-                className={`py-3 text-sm font-semibold border-b-2 flex items-center gap-2 transition-colors ${
+                className={`py-3 text-xs font-medium border-b-2 flex items-center gap-1.5 transition-colors ${
                   stagingTab === 'unique'
-                    ? 'border-indigo-600 text-indigo-600'
-                    : 'border-transparent text-gray-500 hover:text-gray-700'
+                    ? 'border-slate-900 text-slate-900'
+                    : 'border-transparent text-slate-500 hover:text-slate-800'
                 }`}
               >
-                <CheckCircle2 size={16} className="text-emerald-600" />
-                Approved / Unique Questions ({hierarchyPreviewStats.questionsCount})
+                <CheckCircle2 size={14} className="text-emerald-600" />
+                Approved / Unique ({hierarchyPreviewStats.questionsCount})
               </button>
 
               <button
                 onClick={() => setStagingTab('hierarchy')}
-                className={`py-3 text-sm font-semibold border-b-2 flex items-center gap-2 transition-colors ${
+                className={`py-3 text-xs font-medium border-b-2 flex items-center gap-1.5 transition-colors ${
                   stagingTab === 'hierarchy'
-                    ? 'border-indigo-600 text-indigo-600'
-                    : 'border-transparent text-gray-500 hover:text-gray-700'
+                    ? 'border-slate-900 text-slate-900'
+                    : 'border-transparent text-slate-500 hover:text-slate-800'
                 }`}
               >
-                <Layers size={16} className="text-purple-600" />
+                <Layers size={14} className="text-slate-600" />
                 Curriculum Blueprint Map
               </button>
             </div>
@@ -4145,7 +4437,7 @@ Do you want to proceed?`,
                                   {isSkipped ? (
                                     <button
                                       onClick={() => handleRestoreRow(row.id)}
-                                      className="text-xs text-indigo-600 hover:underline font-medium"
+                                      className="text-xs text-slate-700 hover:underline font-medium"
                                     >
                                       Restore
                                     </button>
@@ -4175,7 +4467,7 @@ Do you want to proceed?`,
                                         onClick={() =>
                                           setEditingRowId(isBeingEdited ? null : row.id)
                                         }
-                                        className="text-xs bg-indigo-50 text-indigo-700 hover:bg-indigo-100 px-2.5 py-1 rounded-md font-medium flex items-center gap-1 transition-colors"
+                                        className="text-xs bg-slate-100 text-slate-800 hover:bg-slate-200 px-2.5 py-1 rounded-md font-medium flex items-center gap-1 transition-colors"
                                       >
                                         <Edit size={12} />
                                         {isBeingEdited ? 'Close Editor' : 'Edit Question'}
@@ -4348,8 +4640,8 @@ Do you want to proceed?`,
                         className="p-3.5 bg-white border border-gray-200 rounded-xl text-xs space-y-1.5"
                       >
                         <div className="flex items-center justify-between">
-                          <span className="font-mono text-gray-400 font-bold">#{idx + 1}</span>
-                          <span className="text-[11px] text-indigo-600 font-medium">
+                          <span className="font-mono text-slate-400 font-medium">#{idx + 1}</span>
+                          <span className="text-[11px] text-slate-600 font-medium">
                             {row.unitTitle} &gt; {row.nodeTitle} &gt; {row.lessonTitle}
                           </span>
                         </div>
@@ -4390,14 +4682,6 @@ Do you want to proceed?`,
                           op.subject === 'mixed'
                             ? '4 Subjects (Boss)'
                             : SUBJECT_CATALOG[op.subject].shortLabel;
-                        const badgeMap = {
-                          topup_lesson: 'bg-emerald-100 text-emerald-800 border-emerald-200',
-                          new_lesson: 'bg-indigo-100 text-indigo-800 border-indigo-200',
-                          new_node: 'bg-purple-100 text-purple-800 border-purple-200',
-                          new_unit: 'bg-amber-100 text-amber-900 border-amber-200',
-                          waiting_pool: 'bg-sky-100 text-sky-900 border-sky-200',
-                          promote_node: 'bg-emerald-600 text-white border-emerald-700',
-                        };
                         const labelMap = {
                           topup_lesson: 'TOP-UP SLOT',
                           new_lesson: 'NEW LESSON',
@@ -4406,36 +4690,42 @@ Do you want to proceed?`,
                           waiting_pool: 'WAITING POOL',
                           promote_node: 'PROMOTE COMPLETE',
                         };
-                        return (
-                          <div
-                            key={idx}
-                            className="p-3 bg-white border border-gray-200 rounded-xl text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2"
-                          >
-                            <div className="flex flex-wrap items-center gap-2 min-w-0">
-                              <span className={`px-2 py-0.5 rounded font-bold text-[10px] border ${badgeMap[op.kind]}`}>
-                                {labelMap[op.kind]}
-                              </span>
-                              <span
-                                className="px-2 py-0.5 rounded text-[10px] font-semibold bg-slate-100 text-slate-700"
-                              >
-                                {subjectLabel}
-                              </span>
-                              <span className="font-medium text-gray-800 truncate">
-                                {op.unitTitle} &gt; {op.nodeTitle}
-                                {op.lessonTitle ? ` > ${op.lessonTitle}` : ''}
-                              </span>
+                          return (
+                            <div
+                              key={idx}
+                              className="p-3 bg-white border border-slate-200 rounded-xl text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                            >
+                              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                                <span
+                                  className={`px-2 py-0.5 rounded font-medium text-[10px] border ${
+                                    op.kind === 'promote_node'
+                                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                      : op.kind === 'waiting_pool'
+                                      ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                      : 'bg-slate-100 text-slate-800 border-slate-200'
+                                  }`}
+                                >
+                                  {labelMap[op.kind]}
+                                </span>
+                                <span className="px-2 py-0.5 rounded text-[10px] font-medium bg-slate-50 text-slate-700 border border-slate-200">
+                                  {subjectLabel}
+                                </span>
+                                <span className="font-medium text-slate-800 truncate">
+                                  {op.unitTitle} &gt; {op.nodeTitle}
+                                  {op.lessonTitle ? ` > ${op.lessonTitle}` : ''}
+                                </span>
+                              </div>
+                              <div className="font-mono text-[11px] font-medium text-slate-600 shrink-0">
+                                {op.kind === 'topup_lesson' || op.kind === 'new_lesson'
+                                  ? `${op.beforeCount} + ${op.addedCount} → ${op.afterCount}/25 Qs`
+                                  : op.kind === 'waiting_pool'
+                                  ? `${op.addedCount} Qs held cleanly`
+                                  : op.kind === 'promote_node'
+                                  ? `Promoted → Complete (${op.afterCount}/${op.targetCapacity} Qs)`
+                                  : 'Created for structure'}
+                              </div>
                             </div>
-                            <div className="font-mono text-[11px] font-semibold text-gray-700 shrink-0">
-                              {op.kind === 'topup_lesson' || op.kind === 'new_lesson'
-                                ? `${op.beforeCount} + ${op.addedCount} → ${op.afterCount}/25 Qs`
-                                : op.kind === 'waiting_pool'
-                                ? `${op.addedCount} Qs held cleanly`
-                                : op.kind === 'promote_node'
-                                ? `Promoted → Complete (${op.afterCount}/${op.targetCapacity} Qs)`
-                                : 'Created for structure'}
-                            </div>
-                          </div>
-                        );
+                          );
                       })}
                     </div>
                   )}
@@ -4444,15 +4734,15 @@ Do you want to proceed?`,
 
               {stagingTab === 'hierarchy' && (hierarchyMode !== 'auto_fit' || !incrementalFitPlan) && (
                 <div className="space-y-4">
-                  <div className="p-4 bg-indigo-50/70 border border-indigo-100 rounded-xl text-xs text-indigo-900 leading-relaxed flex items-center justify-between">
+                  <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-700 leading-relaxed flex items-center justify-between gap-3">
                     <div>
-                      <strong>Automated Structure Generation:</strong>{' '}
+                      <strong className="text-slate-900">Automated Structure Generation:</strong>{' '}
                       {hierarchyMode === 'auto_partition'
                         ? `Each lesson contains strictly 25 questions. Any leftover questions insufficient to form a full 25-question lesson are aborted.`
                         : 'Using exact lesson titles from CSV (lessons with < 25 questions are aborted).'}
                     </div>
                     {hierarchyMode === 'auto_partition' && (
-                      <span className="shrink-0 bg-indigo-600 text-white font-bold px-3 py-1 rounded-full text-xs shadow-xs">
+                      <span className="shrink-0 bg-slate-900 text-white font-medium px-3 py-1 rounded-full text-xs">
                         Strict 25 Qs / Lesson ({lessonsPerNode === 0 ? 'All Full Lessons' : `Max ${lessonsPerNode} Lessons`})
                       </span>
                     )}
@@ -4479,21 +4769,21 @@ Do you want to proceed?`,
                         key={uTitle}
                         className="border border-gray-200 rounded-xl overflow-hidden bg-white shadow-sm"
                       >
-                        <div className="p-3 bg-gray-50 border-b border-gray-200 flex items-center justify-between">
-                          <div className="flex items-center gap-2 font-bold text-sm text-gray-800">
-                            <Layers size={16} className="text-indigo-600" />
+                        <div className="p-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+                          <div className="flex items-center gap-2 font-medium text-sm text-slate-900">
+                            <Layers size={15} className="text-slate-600" />
                             Unit: {uTitle}
                             {existingUnit ? (
-                              <span className="text-[10px] bg-blue-100 text-blue-700 px-2 py-0.5 rounded font-normal">
+                              <span className="text-[10px] bg-slate-100 text-slate-700 border border-slate-200 px-2 py-0.5 rounded font-normal">
                                 Merging into Existing Unit
                               </span>
                             ) : (
-                              <span className="text-[10px] bg-emerald-100 text-emerald-700 px-2 py-0.5 rounded font-normal">
+                              <span className="text-[10px] bg-emerald-50 text-emerald-700 border border-emerald-200 px-2 py-0.5 rounded font-normal">
                                 New Unit will be created
                               </span>
                             )}
                           </div>
-                          <span className="text-xs text-gray-500 font-medium">
+                          <span className="text-xs text-slate-500 font-medium">
                             {unitRows.length} questions
                           </span>
                         </div>
@@ -4511,24 +4801,24 @@ Do you want to proceed?`,
                             return (
                               <div
                                 key={nTitle}
-                                className="ml-2 pl-3 border-l-2 border-indigo-200 text-xs space-y-2"
+                                className="ml-2 pl-3 border-l-2 border-slate-200 text-xs space-y-2"
                               >
-                                <div className="font-semibold text-gray-800 flex items-center justify-between bg-indigo-50/40 p-2 rounded-lg border border-indigo-100/60">
+                                <div className="font-medium text-slate-800 flex items-center justify-between bg-slate-50 p-2 rounded-lg border border-slate-200">
                                   <div className="flex items-center gap-1.5">
-                                    <Target size={14} className="text-indigo-600" />
+                                    <Target size={14} className="text-slate-600" />
                                     <span>Node: {nTitle}</span>
                                   </div>
                                   <div className="flex items-center gap-2">
                                     {abortedRows.length > 0 && (
                                       <span
-                                        className="text-[11px] font-semibold text-rose-700 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded-full flex items-center gap-1"
+                                        className="text-[11px] font-medium text-rose-700 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded-full flex items-center gap-1"
                                         title={`${abortedRows.length} leftover questions cannot form a full 25-question lesson and will be aborted.`}
                                       >
                                         <AlertTriangle size={12} className="text-rose-600" />
                                         {abortedRows.length} Aborted
                                       </span>
                                     )}
-                                    <span className="text-[11px] font-bold text-indigo-700 bg-white border border-indigo-200 px-2 py-0.5 rounded-full">
+                                    <span className="text-[11px] font-medium text-slate-700 bg-white border border-slate-200 px-2 py-0.5 rounded-full">
                                       {partitions.length} Lessons • {partitions.reduce((acc, p) => acc + p.rows.length, 0)} Qs
                                     </span>
                                   </div>
@@ -4547,13 +4837,13 @@ Do you want to proceed?`,
                                       {partitions.map((p) => (
                                         <div
                                           key={p.lessonTitle}
-                                          className="flex items-center justify-between p-2 rounded-lg bg-gray-50 border border-gray-200 text-gray-700"
+                                          className="flex items-center justify-between p-2 rounded-lg bg-slate-50 border border-slate-200 text-slate-700"
                                         >
                                           <div className="flex items-center gap-1.5 truncate mr-2">
-                                            <BookOpen size={12} className="text-indigo-500 shrink-0" />
+                                            <BookOpen size={12} className="text-slate-500 shrink-0" />
                                             <span className="font-medium text-xs truncate">{p.lessonTitle}</span>
                                           </div>
-                                          <span className="text-[11px] text-emerald-700 font-bold bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded shrink-0 flex items-center gap-1">
+                                          <span className="text-[11px] text-emerald-700 font-medium bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded shrink-0 flex items-center gap-1">
                                             <Check size={11} className="text-emerald-600" />
                                             {p.rows.length} Qs
                                           </span>
@@ -4583,10 +4873,10 @@ Do you want to proceed?`,
             </div>
 
             {/* Modal Bottom Footer */}
-            <div className="px-6 py-4 border-t border-gray-100 bg-gray-50 flex items-center justify-between shrink-0">
+            <div className="px-6 py-4 border-t border-slate-200 bg-slate-50/80 flex items-center justify-between shrink-0">
               <button
                 onClick={() => setShowStagingModal(false)}
-                className="px-4 py-2 text-sm text-gray-600 font-medium hover:bg-gray-200 rounded-xl transition-colors"
+                className="px-4 py-2 text-xs text-slate-700 font-medium bg-white border border-slate-200 hover:bg-slate-100 rounded-lg transition-colors"
               >
                 Cancel
               </button>
@@ -4598,16 +4888,16 @@ Do you want to proceed?`,
                   (hierarchyPreviewStats.questionsCount === 0 &&
                     !(hierarchyMode === 'auto_fit' && incrementalFitPlan && incrementalFitPlan.waitingPoolRows.length > 0))
                 }
-                className="bg-emerald-600 hover:bg-emerald-700 text-white px-6 py-2.5 rounded-xl font-bold flex items-center gap-2 transition-colors disabled:opacity-50 text-sm shadow-md"
+                className="bg-slate-900 hover:bg-slate-800 text-white px-5 py-2 rounded-lg font-medium flex items-center gap-2 transition-colors disabled:opacity-50 text-xs"
               >
                 {actionLoading ? (
                   <>
-                    <Loader2 size={16} className="animate-spin" />
+                    <Loader2 size={15} className="animate-spin" />
                     {importProgress || 'Building Curriculum...'}
                   </>
                 ) : (
                   <>
-                    <Sparkles size={16} />
+                    <Sparkles size={15} />
                     {hierarchyMode === 'auto_fit'
                       ? `Confirm & Auto-Fit (${hierarchyPreviewStats.questionsCount} Live${
                           incrementalFitPlan && incrementalFitPlan.waitingPoolRows.length > 0
@@ -4625,20 +4915,20 @@ Do you want to proceed?`,
 
       {/* --- ADD MODALS (Unit, Node, Lesson, Question) --- */}
       {activeModal && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50 p-4">
-          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden animate-in fade-in zoom-in-95 duration-200">
-            <div className="px-6 py-4 border-b border-gray-100 flex justify-between items-center bg-gray-50/50">
+        <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center z-50 p-4">
+          <div className="bg-white rounded-xl shadow-xl w-full max-w-lg overflow-hidden border border-slate-200 animate-in fade-in zoom-in-95 duration-150">
+            <div className="px-6 py-4 border-b border-slate-200 flex justify-between items-center bg-slate-50/80">
               <div className="flex items-center gap-3">
-                <h3 className="text-lg font-bold text-gray-900">
+                <h3 className="text-base font-semibold text-slate-900 capitalize">
                   {activeModal === 'question' && editingQuestionId
-                    ? 'Edit Question'
-                    : `Create New ${activeModal}`}
+                    ? 'Edit question'
+                    : `Create new ${activeModal}`}
                 </h3>
                 {activeModal === 'question' && (
                   <button
                     type="button"
                     onClick={copyModalQuestionPrompt}
-                    className="text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 px-2.5 py-1 rounded-lg flex items-center gap-1.5 transition-colors cursor-pointer"
+                    className="text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 px-2.5 py-1 rounded-lg flex items-center gap-1.5 transition-colors cursor-pointer"
                     title="Copy Question & AI Prompt"
                   >
                     {copiedQuestionId === (editingQuestionId || 'modal_question') ? (
@@ -4652,35 +4942,35 @@ Do you want to proceed?`,
               </div>
               <button
                 onClick={() => setActiveModal(null)}
-                className="text-gray-400 hover:text-gray-600 bg-gray-100 hover:bg-gray-200 p-1.5 rounded-full transition-colors"
+                className="text-slate-400 hover:text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 p-1.5 rounded-lg transition-colors"
               >
-                <X size={18} />
+                <X size={16} />
               </button>
             </div>
 
             <div className="p-6 space-y-4 max-h-[70vh] overflow-y-auto">
               {errorMsg && (
-                <div className="bg-red-50 text-red-600 text-sm p-3 rounded-xl border border-red-100">
+                <div className="bg-rose-50 text-rose-700 text-xs p-3 rounded-lg border border-rose-200">
                   {errorMsg}
                 </div>
               )}
 
               {activeModal !== 'question' && (
                 <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1.5">Title</label>
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">Title</label>
                   <input
                     type="text"
                     value={addForm.title}
                     onChange={(e) => setAddForm({ ...addForm, title: e.target.value })}
-                    className="w-full border border-gray-300 rounded-xl px-4 py-2.5 focus:ring-2 focus:ring-indigo-500 outline-none text-gray-900 bg-white text-sm"
-                    placeholder="e.g. Ancient India"
+                    className="w-full border border-slate-200 rounded-lg px-3.5 py-2 focus:border-slate-400 outline-none text-slate-900 bg-white text-sm"
+                    placeholder="e.g. पायाभूत संच 10"
                   />
                 </div>
               )}
 
               {activeModal === 'unit' && (
                 <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1.5">
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
                     Theme Color
                   </label>
                   <div className="flex gap-3 items-center">
@@ -4688,13 +4978,13 @@ Do you want to proceed?`,
                       type="color"
                       value={addForm.theme_color}
                       onChange={(e) => setAddForm({ ...addForm, theme_color: e.target.value })}
-                      className="h-10 w-10 rounded cursor-pointer border-0 p-0"
+                      className="h-10 w-10 rounded-lg cursor-pointer border border-slate-200 p-0.5 bg-white"
                     />
                     <input
                       type="text"
                       value={addForm.theme_color}
                       onChange={(e) => setAddForm({ ...addForm, theme_color: e.target.value })}
-                      className="border border-gray-300 rounded-lg px-3 py-1.5 text-xs font-mono uppercase text-gray-900 w-28"
+                      className="border border-slate-200 rounded-lg px-3 py-1.5 text-xs font-mono uppercase text-slate-900 w-28"
                     />
                   </div>
                 </div>
@@ -4703,13 +4993,13 @@ Do you want to proceed?`,
               {activeModal === 'node' && (
                 <div className="grid grid-cols-2 gap-4">
                   <div>
-                    <label className="block text-sm font-medium text-gray-700 mb-1.5">
+                    <label className="block text-xs font-medium text-slate-700 mb-1.5">
                       Node Type
                     </label>
                     <select
                       value={addForm.node_type}
                       onChange={(e) => setAddForm({ ...addForm, node_type: e.target.value })}
-                      className="w-full border border-gray-300 rounded-xl px-3 py-2 text-sm bg-white text-gray-900"
+                      className="w-full border border-slate-200 rounded-lg px-3 py-2 text-xs bg-white text-slate-900"
                     >
                       <option value="incomplete">Incomplete (In Progress)</option>
                       <option value="complete">Complete (5×25 Multi-Subject)</option>
@@ -4720,7 +5010,7 @@ Do you want to proceed?`,
                     </select>
                   </div>
                   <div>
-                    <label className="block text-sm font-medium text-gray-700 mb-1.5">
+                    <label className="block text-xs font-medium text-slate-700 mb-1.5">
                       Animation
                     </label>
                     <select
@@ -4728,7 +5018,7 @@ Do you want to proceed?`,
                       onChange={(e) =>
                         setAddForm({ ...addForm, animation_preset: e.target.value })
                       }
-                      className="w-full border border-gray-300 rounded-xl px-3 py-2 text-sm bg-white text-gray-900"
+                      className="w-full border border-slate-200 rounded-lg px-3 py-2 text-xs bg-white text-slate-900"
                     >
                       <option value="heartbeat">Heartbeat</option>
                       <option value="bounce">Bounce</option>
@@ -4742,7 +5032,7 @@ Do you want to proceed?`,
               {activeModal === 'question' && (
                 <div className="space-y-4">
                   <div>
-                    <label className="block text-sm font-medium text-gray-700 mb-1.5">
+                    <label className="block text-xs font-medium text-slate-700 mb-1.5">
                       Question Text
                     </label>
                     <textarea
@@ -4750,14 +5040,14 @@ Do you want to proceed?`,
                       onChange={(e) =>
                         setAddQuestionForm({ ...addQuestionForm, question_text: e.target.value })
                       }
-                      className="w-full border border-gray-300 rounded-xl px-4 py-2.5 outline-none h-24 resize-none text-gray-900 bg-white text-sm"
+                      className="w-full border border-slate-200 rounded-lg px-3.5 py-2.5 outline-none focus:border-slate-400 h-24 resize-none text-slate-900 bg-white text-sm"
                       placeholder="Enter the question..."
                     />
                   </div>
                   <div className="grid grid-cols-2 gap-3">
                     {['a', 'b', 'c', 'd'].map((opt) => (
                       <div key={opt}>
-                        <label className="block text-xs font-medium text-gray-500 mb-1 uppercase">
+                        <label className="block text-xs font-medium text-slate-500 mb-1 uppercase">
                           Option {opt}
                         </label>
                         <input
@@ -4769,14 +5059,14 @@ Do you want to proceed?`,
                               [`option_${opt}`]: e.target.value,
                             })
                           }
-                          className="w-full border border-gray-300 rounded-lg px-3 py-1.5 outline-none text-xs text-gray-900 bg-white"
+                          className="w-full border border-slate-200 rounded-lg px-3 py-1.5 outline-none focus:border-slate-400 text-xs text-slate-900 bg-white"
                         />
                       </div>
                     ))}
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                     <div>
-                      <label className="block text-sm font-medium text-gray-700 mb-1.5">
+                      <label className="block text-xs font-medium text-slate-700 mb-1.5">
                         Correct Option
                       </label>
                       <select
@@ -4784,7 +5074,7 @@ Do you want to proceed?`,
                         onChange={(e) =>
                           setAddQuestionForm({ ...addQuestionForm, correct_option: e.target.value })
                         }
-                        className="w-full border border-gray-300 rounded-xl px-3 py-2 text-sm bg-white text-gray-900"
+                        className="w-full border border-slate-200 rounded-lg px-3 py-2 text-xs bg-white text-slate-900"
                       >
                         <option value="A">Option A</option>
                         <option value="B">Option B</option>
@@ -4793,7 +5083,7 @@ Do you want to proceed?`,
                       </select>
                     </div>
                     <div>
-                      <label className="block text-sm font-medium text-gray-700 mb-1.5">
+                      <label className="block text-xs font-medium text-slate-700 mb-1.5">
                         Subject
                       </label>
                       <select
@@ -4804,7 +5094,7 @@ Do you want to proceed?`,
                             subject: e.target.value as SubjectKey,
                           })
                         }
-                        className="w-full border border-gray-300 rounded-xl px-3 py-2 text-sm bg-white text-gray-900"
+                        className="w-full border border-slate-200 rounded-lg px-3 py-2 text-xs bg-white text-slate-900"
                       >
                         {SUBJECT_ORDER.map((s) => (
                           <option key={s} value={s}>
@@ -4814,7 +5104,7 @@ Do you want to proceed?`,
                       </select>
                     </div>
                     <div>
-                      <label className="block text-sm font-medium text-gray-700 mb-1.5">
+                      <label className="block text-xs font-medium text-slate-700 mb-1.5">
                         Difficulty
                       </label>
                       <select
@@ -4825,7 +5115,7 @@ Do you want to proceed?`,
                             difficulty_level: Number(e.target.value) as DifficultyLevel,
                           })
                         }
-                        className="w-full border border-gray-300 rounded-xl px-3 py-2 text-sm bg-white text-gray-900"
+                        className="w-full border border-slate-200 rounded-lg px-3 py-2 text-xs bg-white text-slate-900"
                       >
                         {([1, 2, 3, 4, 5] as DifficultyLevel[]).map((lvl) => (
                           <option key={lvl} value={lvl}>
@@ -4837,29 +5127,16 @@ Do you want to proceed?`,
                   </div>
                   <div>
                     <div className="flex items-center justify-between mb-1.5">
-                      <label className="block text-sm font-medium text-gray-700">
+                      <label className="block text-xs font-medium text-slate-700">
                         Explanation (Optional)
                       </label>
-                      <button
-                        type="button"
-                        onClick={copyModalQuestionPrompt}
-                        className="text-xs font-semibold text-indigo-600 hover:text-indigo-800 flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 border border-indigo-100 transition-colors cursor-pointer"
-                        title="Copy formatted question & prompt to paste into AI for generating explanation"
-                      >
-                        {copiedQuestionId === (editingQuestionId || 'modal_question') ? (
-                          <Check size={13} className="text-emerald-600" />
-                        ) : (
-                          <Copy size={13} />
-                        )}
-                        <span>{copiedQuestionId === (editingQuestionId || 'modal_question') ? 'Prompt Copied!' : 'Copy AI Prompt'}</span>
-                      </button>
                     </div>
                     <textarea
                       value={addQuestionForm.explanation}
                       onChange={(e) =>
                         setAddQuestionForm({ ...addQuestionForm, explanation: e.target.value })
                       }
-                      className="w-full border border-gray-300 rounded-xl px-4 py-2 outline-none h-18 resize-none text-xs text-gray-900 bg-white"
+                      className="w-full border border-slate-200 rounded-lg px-3.5 py-2 outline-none focus:border-slate-400 h-20 resize-none text-xs text-slate-900 bg-white"
                       placeholder="Why is this correct?"
                     />
                   </div>
@@ -4867,37 +5144,37 @@ Do you want to proceed?`,
               )}
             </div>
 
-            <div className="px-6 py-4 border-t border-gray-100 bg-gray-50/50 flex justify-between items-center gap-3">
+            <div className="px-6 py-4 border-t border-slate-200 bg-slate-50/80 flex justify-between items-center gap-3">
               {activeModal === 'question' ? (
                 <button
                   type="button"
                   onClick={copyModalQuestionPrompt}
-                  className="px-3.5 py-2 text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 rounded-xl border border-indigo-200 flex items-center gap-2 transition-all shadow-xs cursor-pointer"
+                  className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 rounded-lg border border-slate-200 flex items-center gap-1.5 transition-colors cursor-pointer"
                   title="Copy formatted question, options, correct answer, and explanation prompt"
                 >
                   {copiedQuestionId === (editingQuestionId || 'modal_question') ? (
-                    <Check size={14} className="text-emerald-600" />
+                    <Check size={13} className="text-emerald-600" />
                   ) : (
-                    <Copy size={14} />
+                    <Copy size={13} />
                   )}
                   <span>{copiedQuestionId === (editingQuestionId || 'modal_question') ? 'Prompt Copied!' : 'Copy AI Prompt'}</span>
                 </button>
               ) : (
                 <div />
               )}
-              <div className="flex items-center gap-3">
+              <div className="flex items-center gap-2.5">
                 <button
                   onClick={() => setActiveModal(null)}
-                  className="px-4 py-2 text-sm text-gray-600 font-medium hover:bg-gray-200 rounded-xl transition-colors"
+                  className="px-4 py-1.5 text-xs text-slate-700 font-medium bg-white border border-slate-200 hover:bg-slate-100 rounded-lg transition-colors"
                 >
                   Cancel
                 </button>
                 <button
                   onClick={handleSaveAdd}
                   disabled={actionLoading}
-                  className="bg-indigo-600 hover:bg-indigo-700 text-white px-5 py-2 rounded-xl text-sm font-semibold flex items-center gap-2 transition-colors disabled:opacity-50 shadow-sm"
+                  className="bg-slate-900 hover:bg-slate-800 text-white px-4 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors disabled:opacity-50"
                 >
-                  {actionLoading ? <Loader2 size={16} className="animate-spin" /> : <Save size={16} />}
+                  {actionLoading ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />}
                   {activeModal === 'question' && editingQuestionId ? 'Update' : 'Create'}
                 </button>
               </div>
@@ -4908,36 +5185,36 @@ Do you want to proceed?`,
 
       {/* --- MOVE MODAL (Lesson / Node / Batch Lessons) --- */}
       {moveModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4">
-          <div className="bg-white rounded-2xl shadow-2xl max-w-md w-full overflow-hidden border border-gray-100 animate-in fade-in zoom-in-95 duration-150">
-            <div className="p-5 border-b border-gray-100 bg-gray-50/80 flex items-center justify-between">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-xs p-4">
+          <div className="bg-white rounded-xl shadow-xl max-w-md w-full overflow-hidden border border-slate-200 animate-in fade-in zoom-in-95 duration-150">
+            <div className="p-5 border-b border-slate-200 bg-slate-50/80 flex items-center justify-between">
               <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-lg bg-indigo-100 text-indigo-700 flex items-center justify-center shrink-0">
-                  {moveModal.type === 'node' ? <Move size={18} /> : <ArrowRightLeft size={18} />}
+                <div className="w-8 h-8 rounded-lg bg-slate-100 border border-slate-200 text-slate-700 flex items-center justify-center shrink-0">
+                  {moveModal.type === 'node' ? <Move size={16} /> : <ArrowRightLeft size={16} />}
                 </div>
                 <div className="min-w-0">
-                  <h3 className="font-bold text-gray-900 text-sm truncate">
+                  <h3 className="font-semibold text-slate-900 text-sm truncate">
                     {moveModal.type === 'node'
                       ? 'Move Node to Another Unit'
                       : moveModal.itemIds.length > 1
                       ? `Move ${moveModal.itemIds.length} Selected Lessons`
                       : 'Move Lesson to Another Node'}
                   </h3>
-                  <p className="text-xs text-gray-500 truncate max-w-xs">{moveModal.title}</p>
+                  <p className="text-xs text-slate-500 truncate max-w-xs">{moveModal.title}</p>
                 </div>
               </div>
               <button
                 onClick={() => setMoveModal(null)}
-                className="text-gray-400 hover:text-gray-600 p-1 rounded-lg"
+                className="text-slate-400 hover:text-slate-700 p-1 rounded-lg"
               >
-                <X size={18} />
+                <X size={16} />
               </button>
             </div>
 
             <div className="p-5 space-y-4">
               {/* Destination Unit */}
               <div>
-                <label className="block text-xs font-bold text-gray-700 mb-1.5">
+                <label className="block text-xs font-medium text-slate-700 mb-1.5">
                   Select Destination Unit
                 </label>
                 <select
@@ -4951,7 +5228,7 @@ Do you want to proceed?`,
                       targetNodeId: uNodes[0]?.id || '',
                     });
                   }}
-                  className="w-full border border-gray-300 rounded-xl px-3 py-2 text-sm bg-white text-gray-900 focus:ring-2 focus:ring-indigo-500 outline-none"
+                  className="w-full border border-slate-200 rounded-lg px-3 py-2 text-xs bg-white text-slate-900 focus:border-slate-400 outline-none"
                 >
                   {units.map((u) => {
                     const uNodes = nodes.filter((n) => n.unit_id === u.id);
@@ -4968,11 +5245,11 @@ Do you want to proceed?`,
               {/* Destination Node (if moving lesson) */}
               {moveModal.type !== 'node' && (
                 <div>
-                  <label className="block text-xs font-bold text-gray-700 mb-1.5">
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
                     Select Destination Node
                   </label>
                   {nodes.filter((n) => n.unit_id === moveModal.targetUnitId).length === 0 ? (
-                    <p className="text-xs text-gray-400 italic">
+                    <p className="text-xs text-slate-400 italic">
                       No nodes in this unit. Please select another unit.
                     </p>
                   ) : (
@@ -4981,7 +5258,7 @@ Do you want to proceed?`,
                       onChange={(e) =>
                         setMoveModal({ ...moveModal, targetNodeId: e.target.value })
                       }
-                      className="w-full border border-gray-300 rounded-xl px-3 py-2 text-sm bg-white text-gray-900 focus:ring-2 focus:ring-indigo-500 outline-none"
+                      className="w-full border border-slate-200 rounded-lg px-3 py-2 text-xs bg-white text-slate-900 focus:border-slate-400 outline-none"
                     >
                       {nodes
                         .filter((n) => n.unit_id === moveModal.targetUnitId)
@@ -5007,7 +5284,7 @@ Do you want to proceed?`,
                   );
                   if (targetUnitNodes.length >= 8) {
                     return (
-                      <div className="p-3 bg-amber-50 rounded-xl border border-amber-200 text-xs text-amber-800 flex items-start gap-2">
+                      <div className="p-3 bg-amber-50 rounded-lg border border-amber-200 text-xs text-amber-800 flex items-start gap-2">
                         <AlertTriangle size={15} className="text-amber-600 shrink-0 mt-0.5" />
                         <span>
                           Destination Unit already has {targetUnitNodes.length} nodes (8-node limit reached).
@@ -5023,7 +5300,7 @@ Do you want to proceed?`,
                   const totalAfterMove = targetNodeLessons.length + moveModal.itemIds.length;
                   if (totalAfterMove > 5) {
                     return (
-                      <div className="p-3 bg-rose-50 rounded-xl border border-rose-200 text-xs text-rose-800 flex items-start gap-2">
+                      <div className="p-3 bg-rose-50 rounded-lg border border-rose-200 text-xs text-rose-800 flex items-start gap-2">
                         <AlertTriangle size={15} className="text-rose-600 shrink-0 mt-0.5" />
                         <span>
                           Destination Node currently has {targetNodeLessons.length} lessons.
@@ -5037,10 +5314,10 @@ Do you want to proceed?`,
               })()}
             </div>
 
-            <div className="p-4 bg-gray-50 border-t border-gray-100 flex items-center justify-end gap-2.5">
+            <div className="p-4 bg-slate-50/80 border-t border-slate-200 flex items-center justify-end gap-2">
               <button
                 onClick={() => setMoveModal(null)}
-                className="px-4 py-2 border border-gray-300 rounded-xl text-xs font-semibold text-gray-700 hover:bg-white transition-colors"
+                className="px-4 py-1.5 border border-slate-200 bg-white rounded-lg text-xs font-medium text-slate-700 hover:bg-slate-100 transition-colors"
               >
                 Cancel
               </button>
@@ -5056,7 +5333,7 @@ Do you want to proceed?`,
                     handleMoveLesson(moveModal.itemIds, moveModal.targetNodeId);
                   }
                 }}
-                className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition-all shadow-sm flex items-center gap-1.5 disabled:opacity-50"
+                className="px-4 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-xs font-medium transition-colors flex items-center gap-1.5 disabled:opacity-50"
               >
                 {actionLoading ? (
                   <Loader2 size={14} className="animate-spin" />
@@ -5086,88 +5363,88 @@ Do you want to proceed?`,
           s.deletedEmptyNodes > 0;
 
         return (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4">
-          <div className="bg-white rounded-2xl shadow-2xl max-w-lg w-full overflow-hidden border border-gray-100">
-            <div className="p-5 border-b border-gray-100 bg-gray-50 flex items-center justify-between">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-xs p-4">
+          <div className="bg-white rounded-xl shadow-xl max-w-lg w-full overflow-hidden border border-slate-200">
+            <div className="p-5 border-b border-slate-200 bg-slate-50/80 flex items-center justify-between">
               <div>
-                <h3 className="font-bold text-gray-900 text-base">Audit &amp; Multi-Subject Auto-Pack</h3>
-                <p className="text-xs text-gray-500 mt-0.5">
-                  Deterministic 5-Lesson Multi-Subject layout: L1 Marathi, L2 GK, L3 Maths, L4 Reasoning, L5 Mixed Boss (25 Qs each). Complete nodes come first; Incomplete nodes trail &amp; auto-promote when filled.
+                <h3 className="font-semibold text-slate-900 text-base">Audit &amp; Multi-Subject Auto-Pack</h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Repacks unlocked Incomplete nodes while keeping all Complete &amp; Locked nodes/units untouched.
                 </p>
               </div>
               <button
                 onClick={() => setShowRepairModal(false)}
-                className="text-gray-400 hover:text-gray-600 p-1 rounded-lg"
+                className="text-slate-400 hover:text-slate-700 p-1 rounded-lg"
               >
-                <X size={18} />
+                <X size={16} />
               </button>
             </div>
 
             <div className="p-5 space-y-3 text-xs">
               <div className="grid grid-cols-2 gap-3">
                 <div className="p-3 bg-slate-50 rounded-xl border border-slate-200">
-                  <div className="text-slate-500">Questions Repacked</div>
-                  <div className="text-lg font-bold text-slate-900 mt-0.5">
+                  <div className="text-slate-500">Unlocked Qs Repacked</div>
+                  <div className="text-lg font-semibold text-slate-900 mt-0.5">
                     {s.totalQuestionsRepacked} Qs
                   </div>
                   <div className="text-[11px] text-slate-500">
                     {s.movedQuestionsCount} question move(s)
                   </div>
                 </div>
-                <div className="p-3 bg-emerald-50 rounded-xl border border-emerald-200">
-                  <div className="text-emerald-700">Complete vs Incomplete Nodes</div>
-                  <div className="text-lg font-bold text-emerald-900 mt-0.5">
+                <div className="p-3 bg-emerald-50/60 rounded-xl border border-emerald-200">
+                  <div className="text-emerald-700">Complete vs Incomplete</div>
+                  <div className="text-base font-semibold text-emerald-900 mt-0.5">
                     {s.completeNodesAfter} Complete • {s.incompleteNodesAfter} Incomplete
                   </div>
                   <div className="text-[11px] text-emerald-700">
-                    {s.full25LessonsAfter} Full (25 Qs) + {s.partialLessonsAfter} open slot(s)
+                    {s.preservedLockedOrCompleteNodesCount} node(s) protected in place
                   </div>
                 </div>
-                <div className="p-3 bg-rose-50 rounded-xl border border-rose-200">
+                <div className="p-3 bg-rose-50/60 rounded-xl border border-rose-200">
                   <div className="text-rose-700">Cleanup</div>
-                  <div className="text-sm font-bold text-rose-900 mt-0.5">
+                  <div className="text-sm font-semibold text-rose-900 mt-0.5">
                     {s.deletedEmptyLessons} empty lesson(s)
                   </div>
                   <div className="text-[11px] text-rose-700">
-                    {s.deletedEmptyNodes} redundant node(s){s.deletedEmptyUnits > 0 ? ` • ${s.deletedEmptyUnits} empty overflow unit(s)` : ''}
+                    {s.deletedEmptyNodes} redundant node(s){s.deletedEmptyUnits > 0 ? ` • ${s.deletedEmptyUnits} empty unit(s)` : ''}
                   </div>
                 </div>
-                <div className="p-3 bg-indigo-50 rounded-xl border border-indigo-200">
-                  <div className="text-indigo-700">Sync &amp; Expansion</div>
-                  <div className="text-sm font-bold text-indigo-900 mt-0.5">
+                <div className="p-3 bg-slate-50 rounded-xl border border-slate-200">
+                  <div className="text-slate-600">Sync &amp; Expansion</div>
+                  <div className="text-sm font-semibold text-slate-900 mt-0.5">
                     {s.updatedNodes} node sync • +{s.createdNodes} nodes
                   </div>
-                  <div className="text-[11px] text-indigo-700">
+                  <div className="text-[11px] text-slate-600">
                     {s.promotedNodesCount > 0 ? `${s.promotedNodesCount} promoted • ` : ''}+{s.createdLessons} lessons / +{s.createdUnits} units
                   </div>
                 </div>
               </div>
               {hasPendingDbChanges ? (
                 <p className="text-[11px] text-slate-600 leading-relaxed bg-slate-50 p-3 rounded-xl border border-slate-200">
-                  Every Complete Node holds all 4 subjects + Mixed 4-Subject Boss (125 Qs total). Leftover surplus stays organized cleanly in Incomplete Nodes ready to auto-promote on your next PDF upload. Zero questions are deleted.
+                  Protected Complete &amp; Locked nodes/units are never modified or unpacked. Only unlocked staging Incomplete items will be consolidated cleanly. Zero questions are deleted.
                 </p>
               ) : (
-                <div className="text-[11px] text-emerald-800 leading-relaxed bg-emerald-50 p-3 rounded-xl border border-emerald-200 flex items-center gap-2 font-medium">
+                <div className="text-[11px] text-emerald-800 leading-relaxed bg-emerald-50/70 p-3 rounded-xl border border-emerald-200 flex items-center gap-2 font-medium">
                   <CheckCircle2 size={15} className="text-emerald-600 shrink-0" />
                   <span>
-                    Curriculum is already 100% synced and packed into the 5×25 Multi-Subject layout! No database updates are needed right now.
+                    All unlocked curriculum nodes are already 100% synced and packed ({s.preservedLockedOrCompleteNodesCount} Complete/Locked node(s) safely preserved).
                   </span>
                 </div>
               )}
             </div>
 
-            <div className="p-4 bg-gray-50 border-t border-gray-100 flex items-center justify-end gap-2.5">
+            <div className="p-4 bg-slate-50/80 border-t border-slate-200 flex items-center justify-end gap-2">
               <button
                 onClick={() => setShowRepairModal(false)}
                 disabled={actionLoading}
-                className="px-4 py-2 border border-gray-300 rounded-xl text-xs font-semibold text-gray-700 hover:bg-white transition-colors"
+                className="px-4 py-1.5 border border-slate-200 bg-white rounded-lg text-xs font-medium text-slate-700 hover:bg-slate-100 transition-colors"
               >
                 {hasPendingDbChanges ? 'Cancel' : 'Close'}
               </button>
               <button
                 onClick={handleConfirmRepairPlan}
                 disabled={actionLoading || !hasPendingDbChanges}
-                className="px-5 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50"
+                className="px-4 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
               >
                 {actionLoading ? (
                   <>
