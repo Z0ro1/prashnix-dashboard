@@ -1,8 +1,14 @@
 import {
+  buildMultiSubjectNodeTitle,
   DIFFICULTY_RUBRIC,
   DifficultyLevel,
-  LESSON_TIER_TITLES,
+  getLessonSlotDefinition,
+  getMixedSlotSubjectQuotas,
+  inferLessonSlotFromTitleAndQuestions,
+  LessonSlotSubject,
+  MULTI_SUBJECT_LESSON_SLOTS,
   normalizeDifficulty,
+  normalizeQuestionTextForDedup,
   normalizeSubject,
   RoutingStrategy,
   sortQuestionsEasyToHard,
@@ -16,6 +22,7 @@ export const STRICT_LESSONS_PER_NODE = 5;
 export const STRICT_NODES_PER_UNIT = 8;
 
 export type CurriculumTier = 'beginner' | 'standard' | 'mastery' | 'custom';
+export type NodeCompletionStatus = 'complete' | 'incomplete' | 'special';
 
 export interface DbUnitRecord {
   id: string;
@@ -51,8 +58,10 @@ export interface DbQuestionRecord {
   display_id?: string | null;
   is_global_pool?: boolean | null;
   created_at?: string | null;
+  correct_answer?: string | null;
   content?: {
     text?: string;
+    options?: string[] | null;
     subject_tag?: string | null;
     difficulty_level?: number | null;
     topic?: string | null;
@@ -104,6 +113,14 @@ export interface FitPlanNodeCreate {
   tier: CurriculumTier;
 }
 
+export interface FitPlanNodeUpdate {
+  id: string;
+  unitId?: string;
+  title?: string;
+  nodeType?: string;
+  orderIndex?: number;
+}
+
 export interface FitPlanLessonCreate {
   tempLessonId: string;
   nodeId: string;
@@ -114,8 +131,15 @@ export interface FitPlanLessonCreate {
   title: string;
   displayId: string;
   orderIndex: number;
-  subject: SubjectKey;
+  subject: LessonSlotSubject;
   tier: CurriculumTier;
+}
+
+export interface FitPlanLessonUpdate {
+  id: string;
+  title: string;
+  orderIndex: number;
+  nodeId: string;
 }
 
 export interface FitPlanQuestionAssignment {
@@ -139,11 +163,11 @@ export interface FitPlanQuestionAssignment {
 }
 
 export interface FitPlanOperationSummary {
-  kind: 'topup_lesson' | 'new_lesson' | 'new_node' | 'new_unit' | 'waiting_pool';
+  kind: 'topup_lesson' | 'new_lesson' | 'new_node' | 'new_unit' | 'waiting_pool' | 'promote_node';
   unitTitle: string;
   nodeTitle: string;
   lessonTitle?: string;
-  subject: SubjectKey;
+  subject: LessonSlotSubject;
   tier: CurriculumTier;
   beforeCount: number;
   addedCount: number;
@@ -155,8 +179,12 @@ export interface IncrementalFitPlan {
   unitsToShift: { id: string; newOrderIndex: number }[];
   unitsToCreate: FitPlanUnitCreate[];
   nodesToCreate: FitPlanNodeCreate[];
+  nodesToUpdate: FitPlanNodeUpdate[];
   lessonsToCreate: FitPlanLessonCreate[];
+  lessonsToUpdate: FitPlanLessonUpdate[];
   assignments: FitPlanQuestionAssignment[];
+  promotedNodeIds: string[];
+  promotedNodeTitles: string[];
   waitingPoolRows: {
     questionTempId: string;
     existingQuestionId?: string;
@@ -174,7 +202,40 @@ export interface IncrementalFitPlan {
     createdLessonsCount: number;
     createdNodesCount: number;
     createdUnitsCount: number;
+    promotedNodesCount: number;
   };
+}
+
+export interface SlotStatusDetail {
+  orderIndex: 1 | 2 | 3 | 4 | 5;
+  slot: LessonSlotSubject;
+  title: string;
+  shortTag: string;
+  lessonId: string | null;
+  count: number;
+  matchingSubjectCount: number;
+  foreignSubjectCount: number;
+  invalidQuestionCount: number;
+  target: number;
+  missing: number;
+  isFull: boolean;
+}
+
+export interface NodeCompletionSummary {
+  nodeId: string;
+  status: NodeCompletionStatus;
+  targetDbNodeType: string;
+  needsStatusSync: boolean;
+  totalQuestions: number;
+  validQuestions: number;
+  targetQuestions: number;
+  totalMissing: number;
+  presentSlotsCount: number;
+  fullSlotsCount: number;
+  hasSlotCollision: boolean;
+  slots: SlotStatusDetail[];
+  bossSubjectCounts: Record<SubjectKey, number>;
+  missingBossSubjects: SubjectKey[];
 }
 
 export interface CurriculumHealthAudit {
@@ -183,6 +244,13 @@ export interface CurriculumHealthAudit {
   totalLessons: number;
   totalAssignedQuestions: number;
   waitingPoolQuestions: number;
+  completeNodesCount: number;
+  incompleteNodesCount: number;
+  nodesNeedingStatusSync: number;
+  misorderedNodesCount: number;
+  mixedSubjectLegacyLessons: number;
+  packableCompleteNodesCount: number;
+  emptyOverflowUnitsCount: number;
   overNodeUnits: { unitId: string; title: string; nodeCount: number }[];
   overLessonNodes: { nodeId: string; title: string; lessonCount: number }[];
   underfilledLessons: {
@@ -194,7 +262,7 @@ export interface CurriculumHealthAudit {
     unitTitle: string;
     count: number;
     missing: number;
-    subject: SubjectKey;
+    subject: LessonSlotSubject;
     tier: CurriculumTier;
   }[];
   emptyLessonsCount: number;
@@ -205,6 +273,7 @@ export interface CurriculumHealthAudit {
     excess: number;
   }[];
   fragmentedSubjectNodes: number;
+  nodeAudits: Record<string, NodeCompletionSummary>;
   isHealthy: boolean;
 }
 
@@ -217,9 +286,17 @@ export interface RepairMoveQuestion {
 export interface RepairCurriculumPlan {
   unitsToShift: { id: string; newOrderIndex: number }[];
   unitsToCreate: FitPlanUnitCreate[];
+  unitIdsToDelete: string[];
   nodesToCreate: FitPlanNodeCreate[];
+  nodesToUpdate: {
+    id: string;
+    unitId: string;
+    title: string;
+    nodeType: string;
+    orderIndex: number;
+  }[];
   lessonsToCreate: FitPlanLessonCreate[];
-  lessonsToUpdate: { id: string; title: string; orderIndex: number; nodeId: string }[];
+  lessonsToUpdate: FitPlanLessonUpdate[];
   lessonIdsToDelete: string[];
   nodeIdsToDelete: string[];
   questionMoves: RepairMoveQuestion[];
@@ -227,14 +304,24 @@ export interface RepairCurriculumPlan {
     totalQuestionsRepacked: number;
     movedQuestionsCount: number;
     createdUnits: number;
+    deletedEmptyUnits: number;
     createdNodes: number;
+    updatedNodes: number;
     createdLessons: number;
     updatedLessons: number;
     deletedEmptyLessons: number;
     deletedEmptyNodes: number;
     full25LessonsAfter: number;
     partialLessonsAfter: number;
+    completeNodesAfter: number;
+    incompleteNodesAfter: number;
+    promotedNodesCount: number;
   };
+}
+
+export function isSpecialCurriculumNode(nodeType?: string | null): boolean {
+  const t = (nodeType || '').trim().toLowerCase();
+  return t === 'milestone' || t === 'reward' || t === 'weekly_test';
 }
 
 export function resolveDifficultyTier(level?: number | null): Exclude<CurriculumTier, 'custom'> {
@@ -292,10 +379,7 @@ export function inferNodeSubject(node: DbNodeRecord, nodeQuestions: DbQuestionRe
   return normalizeSubject(node.title, '');
 }
 
-export function inferUnitTier(
-  unit: DbUnitRecord,
-  unitQuestions: DbQuestionRecord[]
-): CurriculumTier {
+export function inferUnitTier(unit: DbUnitRecord, unitQuestions: DbQuestionRecord[]): CurriculumTier {
   const fromTitle = resolveUnitTier(unit.title);
   if (fromTitle !== 'custom') return fromTitle;
   if (unitQuestions.length === 0) return 'custom';
@@ -341,32 +425,209 @@ export function allocateUniqueChildDisplayId(
   return candidate;
 }
 
-function buildNextSubjectNodeTitle(
-  subject: SubjectKey,
-  existingNodesInBucket: { title: string }[],
-  existingNodesInUnit: { title: string }[]
-): string {
-  const base = SUBJECT_CATALOG[subject].marathiLabel;
-  const usedTitles = new Set(existingNodesInUnit.map((n) => n.title.trim().toLowerCase()));
-  if (!usedTitles.has(base.toLowerCase()) && existingNodesInBucket.length === 0) {
-    return base;
+function isValidCurriculumQuestionRecord(q: DbQuestionRecord): boolean {
+  const text = (q.content?.text || '').trim();
+  const options = Array.isArray(q.content?.options) ? q.content.options : [];
+  const cleanOptions = options.filter((opt) => typeof opt === 'string' && opt.trim().length > 0);
+  if (text.length < 3 || cleanOptions.length < 4) return false;
+  if (q.correct_answer !== undefined && q.correct_answer !== null && q.correct_answer.trim().length === 0) {
+    return false;
   }
-  let part = Math.max(2, existingNodesInBucket.length + 1);
-  let candidate = `${base} • भाग ${part}`;
-  while (usedTitles.has(candidate.toLowerCase())) {
-    part += 1;
-    candidate = `${base} • भाग ${part}`;
-  }
-  return candidate;
-}
-
-function buildStandardLessonTitle(lessonOrder1Based: number): string {
-  const label = LESSON_TIER_TITLES[lessonOrder1Based - 1] || `सराव संच ${lessonOrder1Based}`;
-  return `Lesson ${lessonOrder1Based}: ${label}`;
+  return true;
 }
 
 /**
- * Computes exact, real-time curriculum criteria health without mutating anything.
+ * Evaluates whether a learning Node satisfies the strict 5-Lesson Multi-Subject contract:
+ *  - Lesson 1: मराठी व्याकरण (25 valid Marathi Qs)
+ *  - Lesson 2: सामान्य ज्ञान व राज्यशास्त्र (25 valid GK Qs)
+ *  - Lesson 3: अंकगणित (25 valid Maths Qs)
+ *  - Lesson 4: बुद्धिमत्ता चाचणी (25 valid Reasoning Qs)
+ *  - Lesson 5: संमिश्र महासराव (Boss) (25 valid Qs covering all 4 subjects)
+ */
+export function classifyNodeCompletion(
+  node: Pick<DbNodeRecord, 'id' | 'title' | 'node_type'>,
+  nodeLessons: DbLessonRecord[],
+  questionsByLesson: Map<string, DbQuestionRecord[]>,
+  qPerLesson: number = STRICT_QUESTIONS_PER_LESSON
+): NodeCompletionSummary {
+  const mixedQuotas = getMixedSlotSubjectQuotas(qPerLesson);
+  const currentDbType = (node.node_type || '').trim().toLowerCase();
+
+  if (isSpecialCurriculumNode(currentDbType)) {
+    const totalQs = nodeLessons.reduce(
+      (sum, l) => sum + (questionsByLesson.get(l.id) || []).length,
+      0
+    );
+    return {
+      nodeId: node.id,
+      status: 'special',
+      targetDbNodeType: currentDbType,
+      needsStatusSync: false,
+      totalQuestions: totalQs,
+      validQuestions: totalQs,
+      targetQuestions: totalQs,
+      totalMissing: 0,
+      presentSlotsCount: nodeLessons.length,
+      fullSlotsCount: nodeLessons.length,
+      hasSlotCollision: false,
+      slots: [],
+      bossSubjectCounts: { marathi: 0, gk: 0, maths: 0, reasoning: 0 },
+      missingBossSubjects: [],
+    };
+  }
+
+  const slotToLessons = new Map<LessonSlotSubject, DbLessonRecord[]>();
+  for (const def of MULTI_SUBJECT_LESSON_SLOTS) {
+    slotToLessons.set(def.slotType, []);
+  }
+
+  const nodeTitleLower = (node.title || '').trim().toLowerCase();
+  const isLikelyMultiSubjectNode =
+    nodeTitleLower.includes('संच') ||
+    nodeTitleLower.includes('set') ||
+    currentDbType === 'complete' ||
+    currentDbType === 'incomplete' ||
+    nodeLessons.length === 5;
+
+  let hasSlotCollision = nodeLessons.length > MULTI_SUBJECT_LESSON_SLOTS.length;
+
+  for (const l of [...nodeLessons].sort((a, b) => (a.order_index || 0) - (b.order_index || 0))) {
+    const lQs = questionsByLesson.get(l.id) || [];
+    const inferredSlot = inferLessonSlotFromTitleAndQuestions(
+      l.order_index || 1,
+      l.title || '',
+      lQs,
+      isLikelyMultiSubjectNode
+    );
+    const list = slotToLessons.get(inferredSlot) || [];
+    list.push(l);
+    if (list.length > 1) hasSlotCollision = true;
+    slotToLessons.set(inferredSlot, list);
+  }
+
+  const slots: SlotStatusDetail[] = [];
+  const bossSubjectCounts: Record<SubjectKey, number> = {
+    marathi: 0,
+    gk: 0,
+    maths: 0,
+    reasoning: 0,
+  };
+
+  let totalQuestions = 0;
+  let validQuestions = 0;
+  let presentSlotsCount = 0;
+  let fullSlotsCount = 0;
+  const seenNormalizedTexts = new Set<string>();
+  let hasDuplicatesInsideNode = false;
+
+  for (const def of MULTI_SUBJECT_LESSON_SLOTS) {
+    const matchedLessons = slotToLessons.get(def.slotType) || [];
+    const primaryLesson = matchedLessons[0] || null;
+    const allSlotQs = matchedLessons.flatMap((l) => questionsByLesson.get(l.id) || []);
+
+    let slotValidCount = 0;
+    let matchingSubjectCount = 0;
+    let foreignSubjectCount = 0;
+    let invalidQuestionCount = 0;
+
+    for (const q of allSlotQs) {
+      totalQuestions += 1;
+      const valid = isValidCurriculumQuestionRecord(q);
+      if (!valid) {
+        invalidQuestionCount += 1;
+        continue;
+      }
+      const dedupKey = normalizeQuestionTextForDedup(q.content?.text || '');
+      if (dedupKey.length > 0) {
+        if (seenNormalizedTexts.has(dedupKey)) {
+          hasDuplicatesInsideNode = true;
+        }
+        seenNormalizedTexts.add(dedupKey);
+      }
+
+      slotValidCount += 1;
+      validQuestions += 1;
+      const subj = normalizeSubject(q.content?.subject_tag || primaryLesson?.title, q.content?.text);
+      if (def.slotType === 'mixed') {
+        bossSubjectCounts[subj] += 1;
+        matchingSubjectCount += 1;
+      } else if (subj === def.slotType) {
+        matchingSubjectCount += 1;
+      } else {
+        foreignSubjectCount += 1;
+      }
+    }
+
+    if (matchedLessons.length > 0 && allSlotQs.length > 0) {
+      presentSlotsCount += 1;
+    }
+
+    const slotBossBalanced =
+      def.slotType !== 'mixed' ||
+      SUBJECT_ORDER.every((s) =>
+        mixedQuotas[s] > 0 ? bossSubjectCounts[s] >= 1 : true
+      );
+
+    const isSlotFull =
+      matchedLessons.length === 1 &&
+      allSlotQs.length === qPerLesson &&
+      slotValidCount === qPerLesson &&
+      foreignSubjectCount === 0 &&
+      slotBossBalanced;
+
+    if (isSlotFull) fullSlotsCount += 1;
+
+    slots.push({
+      orderIndex: def.orderIndex,
+      slot: def.slotType,
+      title: def.title,
+      shortTag: def.shortTag,
+      lessonId: primaryLesson?.id || null,
+      count: allSlotQs.length,
+      matchingSubjectCount,
+      foreignSubjectCount,
+      invalidQuestionCount,
+      target: qPerLesson,
+      missing: Math.max(0, qPerLesson - matchingSubjectCount),
+      isFull: isSlotFull,
+    });
+  }
+
+  const missingBossSubjects = SUBJECT_ORDER.filter(
+    (s) => mixedQuotas[s] > 0 && bossSubjectCounts[s] < 1
+  );
+
+  const isComplete =
+    !hasSlotCollision &&
+    !hasDuplicatesInsideNode &&
+    nodeLessons.length === STRICT_LESSONS_PER_NODE &&
+    fullSlotsCount === STRICT_LESSONS_PER_NODE &&
+    validQuestions === STRICT_LESSONS_PER_NODE * qPerLesson;
+
+  const targetDbNodeType = isComplete ? 'complete' : 'incomplete';
+  const targetQuestions = STRICT_LESSONS_PER_NODE * qPerLesson;
+  const totalMissing = Math.max(0, targetQuestions - validQuestions);
+
+  return {
+    nodeId: node.id,
+    status: isComplete ? 'complete' : 'incomplete',
+    targetDbNodeType,
+    needsStatusSync: currentDbType !== targetDbNodeType,
+    totalQuestions,
+    validQuestions,
+    targetQuestions,
+    totalMissing,
+    presentSlotsCount,
+    fullSlotsCount,
+    hasSlotCollision,
+    slots,
+    bossSubjectCounts,
+    missingBossSubjects,
+  };
+}
+
+/**
+ * Computes real-time Multi-Subject Complete vs Incomplete curriculum health without mutating anything.
  */
 export function auditCurriculumHealth(
   snapshot: LiveCurriculumSnapshot,
@@ -379,6 +640,7 @@ export function auditCurriculumHealth(
   const qTarget = criteria?.questionsPerLesson ?? STRICT_QUESTIONS_PER_LESSON;
   const lTarget = criteria?.lessonsPerNode ?? STRICT_LESSONS_PER_NODE;
   const nTarget = criteria?.nodesPerUnit ?? STRICT_NODES_PER_UNIT;
+  const mixedQuotas = getMixedSlotSubjectQuotas(qTarget);
 
   const questionsByLesson = new Map<string, DbQuestionRecord[]>();
   let waitingPoolQuestions = 0;
@@ -402,18 +664,42 @@ export function auditCurriculumHealth(
   const overLessonNodes: CurriculumHealthAudit['overLessonNodes'] = [];
   const underfilledLessons: CurriculumHealthAudit['underfilledLessons'] = [];
   const overfilledLessons: CurriculumHealthAudit['overfilledLessons'] = [];
+  const nodeAudits: Record<string, NodeCompletionSummary> = {};
+
   let emptyLessonsCount = 0;
   let totalAssignedQuestions = 0;
+  let completeNodesCount = 0;
+  let incompleteNodesCount = 0;
+  let nodesNeedingStatusSync = 0;
+  let misorderedNodesCount = 0;
+  let mixedSubjectLegacyLessons = 0;
   let fragmentedSubjectNodes = 0;
+  let packableCompleteNodesCount = 0;
+  let emptyOverflowUnitsCount = 0;
 
+  const sortedUnits = [...snapshot.units].sort(
+    (a, b) => (a.order_index || 0) - (b.order_index || 0)
+  );
   const unitTierMap = new Map<string, CurriculumTier>();
-  for (const u of snapshot.units) {
-    const unitNodes = snapshot.nodes.filter((n) => n.unit_id === u.id);
+  const tierIncompleteNodesMap = new Map<
+    string,
+    { node: DbNodeRecord; summary: NodeCompletionSummary; unit: DbUnitRecord }[]
+  >();
+  const tierUnitsMetaMap = new Map<
+    string,
+    { unit: DbUnitRecord; nodeCount: number }[]
+  >();
+
+  for (const u of sortedUnits) {
+    const unitNodes = snapshot.nodes
+      .filter((n) => n.unit_id === u.id)
+      .sort((a, b) => (a.order_index || 0) - (b.order_index || 0));
     if (unitNodes.length > nTarget) {
       overNodeUnits.push({ unitId: u.id, title: u.title, nodeCount: unitNodes.length });
     }
     const unitQs: DbQuestionRecord[] = [];
-    const subjNodePartialCount = new Map<SubjectKey, number>();
+    let seenIncompleteInUnit = false;
+    const incompleteInUnit: { node: DbNodeRecord; summary: NodeCompletionSummary }[] = [];
 
     for (const n of unitNodes) {
       const nodeLessons = snapshot.lessons
@@ -422,24 +708,113 @@ export function auditCurriculumHealth(
       if (nodeLessons.length > lTarget) {
         overLessonNodes.push({ nodeId: n.id, title: n.title, lessonCount: nodeLessons.length });
       }
-      const nodeQs: DbQuestionRecord[] = [];
-      let nodeTotalQs = 0;
-      for (const l of nodeLessons) {
-        const lQs = questionsByLesson.get(l.id) || [];
-        nodeQs.push(...lQs);
-        nodeTotalQs += lQs.length;
-      }
+      const nodeQs = nodeLessons.flatMap((l) => questionsByLesson.get(l.id) || []);
       unitQs.push(...nodeQs);
-      const subj = inferNodeSubject(n, nodeQs);
-      if (nodeTotalQs > 0 && (nodeTotalQs < qTarget * lTarget || nodeLessons.length < lTarget)) {
-        subjNodePartialCount.set(subj, (subjNodePartialCount.get(subj) || 0) + 1);
+
+      const summary = classifyNodeCompletion(n, nodeLessons, questionsByLesson, qTarget);
+      nodeAudits[n.id] = summary;
+
+      if (summary.status === 'complete') {
+        completeNodesCount += 1;
+        if (seenIncompleteInUnit) {
+          misorderedNodesCount += 1;
+        }
+      } else if (summary.status === 'incomplete') {
+        incompleteNodesCount += 1;
+        seenIncompleteInUnit = true;
+        incompleteInUnit.push({ node: n, summary });
+      }
+
+      if (summary.needsStatusSync) {
+        nodesNeedingStatusSync += 1;
+      }
+      if (summary.hasSlotCollision || summary.slots.some((s) => s.foreignSubjectCount > 0)) {
+        mixedSubjectLegacyLessons += 1;
       }
     }
 
-    for (const partialNodes of subjNodePartialCount.values()) {
-      if (partialNodes > 1) fragmentedSubjectNodes++;
+    const inferredTier = inferUnitTier(u, unitQs);
+    unitTierMap.set(u.id, inferredTier);
+    const tierKey = inferredTier === 'custom' ? `custom:${u.id}` : inferredTier;
+
+    const unitMetaArr = tierUnitsMetaMap.get(tierKey) || [];
+    unitMetaArr.push({ unit: u, nodeCount: unitNodes.length });
+    tierUnitsMetaMap.set(tierKey, unitMetaArr);
+
+    const incArr = tierIncompleteNodesMap.get(tierKey) || [];
+    for (const item of incompleteInUnit) {
+      incArr.push({ ...item, unit: u });
     }
-    unitTierMap.set(u.id, inferUnitTier(u, unitQs));
+    tierIncompleteNodesMap.set(tierKey, incArr);
+  }
+
+  // Detect real consolidatable subject gaps or unpackable Complete nodes per Tier
+  for (const [, metaUnits] of tierUnitsMetaMap.entries()) {
+    for (let uIdx = 0; uIdx < metaUnits.length; uIdx++) {
+      const curr = metaUnits[uIdx];
+      const isOverflowUnit = curr.unit.title.includes('• भाग') || curr.unit.title.includes('(Part ');
+      if (isOverflowUnit && curr.nodeCount === 0) {
+        emptyOverflowUnitsCount += 1;
+      } else if (uIdx > 0 && curr.nodeCount > 0) {
+        const earlierHasSpace = metaUnits.slice(0, uIdx).some((prev) => prev.nodeCount < nTarget);
+        if (earlierHasSpace) {
+          fragmentedSubjectNodes += 1;
+        }
+      }
+    }
+  }
+
+  for (const [, tierInc] of tierIncompleteNodesMap.entries()) {
+    if (tierInc.length === 0) continue;
+
+    // Count valid questions per subject across all Incomplete nodes in this Tier
+    const tierSubjectPool: Record<SubjectKey, number> = {
+      marathi: 0,
+      gk: 0,
+      maths: 0,
+      reasoning: 0,
+    };
+    for (const { summary } of tierInc) {
+      for (let slotIdx = 0; slotIdx < 4; slotIdx++) {
+        const subj = SUBJECT_ORDER[slotIdx];
+        tierSubjectPool[subj] += summary.slots[slotIdx]?.matchingSubjectCount || 0;
+      }
+      for (const subj of SUBJECT_ORDER) {
+        tierSubjectPool[subj] += summary.bossSubjectCounts[subj] || 0;
+      }
+    }
+
+    if (
+      lTarget >= 5 &&
+      SUBJECT_ORDER.every((s) => tierSubjectPool[s] >= qTarget + mixedQuotas[s])
+    ) {
+      packableCompleteNodesCount += 1;
+      fragmentedSubjectNodes += 1;
+    }
+
+    // Check if an earlier Incomplete node has an underfilled slot (< qTarget) while a later
+    // Incomplete node in the SAME Tier holds surplus questions in that same subject slot
+    if (tierInc.length > 1) {
+      let tierHasConsolidatableGap = false;
+      for (let i = 0; i < tierInc.length - 1 && !tierHasConsolidatableGap; i++) {
+        const earlier = tierInc[i].summary;
+        for (let slotIdx = 0; slotIdx < 4; slotIdx++) {
+          const earlierCount = earlier.slots[slotIdx]?.matchingSubjectCount || 0;
+          if (earlierCount < qTarget) {
+            const laterHasSameSubj = tierInc
+              .slice(i + 1)
+              .some((later) => (later.summary.slots[slotIdx]?.matchingSubjectCount || 0) > 0);
+            if (laterHasSameSubj) {
+              tierHasConsolidatableGap = true;
+              break;
+            }
+          }
+        }
+      }
+      if (tierHasConsolidatableGap) {
+        fragmentedSubjectNodes += 1;
+      }
+    }
   }
 
   for (const lesson of snapshot.lessons) {
@@ -452,9 +827,12 @@ export function auditCurriculumHealth(
     if (count === 0) {
       emptyLessonsCount++;
     } else if (count < qTarget) {
-      const nodeLessons = snapshot.lessons.filter((l) => l.node_id === lesson.node_id);
-      const nodeAllQs = nodeLessons.flatMap((l) => questionsByLesson.get(l.id) || []);
-      const subj = node ? inferNodeSubject(node, nodeAllQs) : 'gk';
+      const slot = inferLessonSlotFromTitleAndQuestions(
+        lesson.order_index || 1,
+        lesson.title || '',
+        lQs,
+        true
+      );
       const tier = unit ? unitTierMap.get(unit.id) || 'beginner' : 'beginner';
       underfilledLessons.push({
         lessonId: lesson.id,
@@ -465,7 +843,7 @@ export function auditCurriculumHealth(
         unitTitle: unit?.title || 'Unknown Unit',
         count,
         missing: qTarget - count,
-        subject: subj,
+        subject: slot,
         tier,
       });
     } else if (count > qTarget) {
@@ -483,8 +861,11 @@ export function auditCurriculumHealth(
     overLessonNodes.length === 0 &&
     emptyLessonsCount === 0 &&
     overfilledLessons.length === 0 &&
-    fragmentedSubjectNodes === 0 &&
-    underfilledLessons.length === 0;
+    nodesNeedingStatusSync === 0 &&
+    misorderedNodesCount === 0 &&
+    mixedSubjectLegacyLessons === 0 &&
+    emptyOverflowUnitsCount === 0 &&
+    fragmentedSubjectNodes === 0;
 
   return {
     totalUnits: snapshot.units.length,
@@ -492,24 +873,35 @@ export function auditCurriculumHealth(
     totalLessons: snapshot.lessons.length,
     totalAssignedQuestions,
     waitingPoolQuestions,
+    completeNodesCount,
+    incompleteNodesCount,
+    nodesNeedingStatusSync,
+    misorderedNodesCount,
+    mixedSubjectLegacyLessons,
+    packableCompleteNodesCount,
+    emptyOverflowUnitsCount,
     overNodeUnits,
     overLessonNodes,
     underfilledLessons,
     emptyLessonsCount,
     overfilledLessons,
     fragmentedSubjectNodes,
+    nodeAudits,
     isHealthy,
   };
 }
 
 /**
- * Pure deterministic incremental slot-filling planner:
- *  1. Combines existing waiting-pool questions matching incoming buckets + incoming questions.
- *  2. Groups by Target Bucket (difficulty tier or chosen unit) + Subject, sorted Easy -> Hard.
- *  3. Tops up existing lessons with < 25 questions FIRST.
- *  4. Adds lessons to existing incomplete nodes (< 5 lessons).
- *  5. Adds new nodes to existing incomplete units (< 8 nodes).
- *  6. Overflows into new Units at the exact right tier order_index (shifting downstream units).
+ * Pure deterministic incremental Multi-Subject slot-fitting planner:
+ *  1. Combines incoming questions + waiting-pool questions matching incoming Tier buckets.
+ *  2. Groups by Tier (`beginner` | `standard` | `mastery` | `custom`), sorted Easy -> Hard per Subject.
+ *  3. Fills & PROMOTES existing `incomplete` nodes FIRST (prioritizing nodes closest to 5x25 completion):
+ *     - Dedicated slots 1..4 (Marathi, GK, Maths, Reasoning)
+ *     - Slot 5 Mixed Boss (respecting 6/6/7/6 caps so all 4 subjects balance cleanly)
+ *     - Automatically promotes any node reaching 5/5 full 25-Q slots -> `'complete'`
+ *  4. Creates new Complete Nodes first (while all 4 subjects sustain 25 + Boss quota),
+ *     then Incomplete Nodes for remaining uneven supplies (or holds small tails in Waiting Pool).
+ *  5. Keeps `'complete'` nodes ordered before `'incomplete'` nodes inside every modified Unit.
  */
 export function planIncrementalCurriculumFit(
   snapshot: LiveCurriculumSnapshot,
@@ -527,22 +919,24 @@ export function planIncrementalCurriculumFit(
   const qPerLesson = Math.max(1, options?.questionsPerLesson ?? STRICT_QUESTIONS_PER_LESSON);
   const lessonsPerNode = Math.max(1, options?.lessonsPerNode ?? STRICT_LESSONS_PER_NODE);
   const nodesPerUnit = Math.max(1, options?.nodesPerUnit ?? STRICT_NODES_PER_UNIT);
-  const routingStrategy = options?.routingStrategy === 'weekly_test' ? 'smart_difficulty' : options?.routingStrategy ?? 'smart_difficulty';
+  const mixedQuotas = getMixedSlotSubjectQuotas(qPerLesson);
+  const routingStrategy =
+    options?.routingStrategy === 'weekly_test'
+      ? 'smart_difficulty'
+      : options?.routingStrategy ?? 'smart_difficulty';
   const holdIncompleteTail = Boolean(options?.holdIncompleteTail);
   const includeWaitingPool = options?.includeWaitingPool ?? true;
 
-  // Build mutable simulation state from live snapshot
   const usedUnitDisplayIds = new Set(snapshot.units.map((u) => u.display_id));
   const usedNodeDisplayIds = new Set(snapshot.nodes.map((n) => n.display_id));
   const usedLessonDisplayIds = new Set(snapshot.lessons.map((l) => l.display_id));
 
-  const lessonCountMap = new Map<string, number>();
   const questionsByLesson = new Map<string, DbQuestionRecord[]>();
   const waitingPoolRecords: DbQuestionRecord[] = [];
 
   for (const q of snapshot.questions) {
     if (!q.lesson_id) {
-      if (includeWaitingPool && q.content?.waiting_pool) {
+      if (includeWaitingPool && (q.content?.waiting_pool || q.is_global_pool)) {
         waitingPoolRecords.push(q);
       }
       continue;
@@ -552,18 +946,17 @@ export function planIncrementalCurriculumFit(
     questionsByLesson.set(q.lesson_id, list);
   }
 
-  for (const l of snapshot.lessons) {
-    lessonCountMap.set(l.id, (questionsByLesson.get(l.id) || []).length);
-  }
-
   interface SimLesson {
     id: string;
     nodeId: string;
     title: string;
     displayId: string;
     orderIndex: number;
+    slot: LessonSlotSubject;
     initialCount: number;
     currentCount: number;
+    subjectCounts: Record<SubjectKey, number>;
+    hasSlotCollision: boolean;
     isNew: boolean;
   }
 
@@ -572,10 +965,15 @@ export function planIncrementalCurriculumFit(
     unitId: string;
     title: string;
     displayId: string;
+    nodeType: string;
+    initialNodeType: string;
     orderIndex: number;
-    subject: SubjectKey;
+    initialOrderIndex: number;
+    isSpecial: boolean;
+    initialComplete: boolean;
     lessons: SimLesson[];
     isNew: boolean;
+    wasTouched: boolean;
   }
 
   interface SimUnit {
@@ -601,30 +999,58 @@ export function planIncrementalCurriculumFit(
         const nodeLessons = snapshot.lessons
           .filter((l) => l.node_id === n.id)
           .sort((a, b) => (a.order_index || 0) - (b.order_index || 0));
-        const nodeAllQs = nodeLessons.flatMap((l) => questionsByLesson.get(l.id) || []);
-        unitAllQs.push(...nodeAllQs);
+        const nodeQs = nodeLessons.flatMap((l) => questionsByLesson.get(l.id) || []);
+        unitAllQs.push(...nodeQs);
+        const completion = classifyNodeCompletion(n, nodeLessons, questionsByLesson, qPerLesson);
+        const isSpecial = completion.status === 'special';
+
+        const simLessons: SimLesson[] = nodeLessons.map((l) => {
+          const lQs = questionsByLesson.get(l.id) || [];
+          const subjCounts: Record<SubjectKey, number> = {
+            marathi: 0,
+            gk: 0,
+            maths: 0,
+            reasoning: 0,
+          };
+          for (const q of lQs) {
+            const s = normalizeSubject(q.content?.subject_tag || l.title, q.content?.text);
+            subjCounts[s] += 1;
+          }
+          const slot = inferLessonSlotFromTitleAndQuestions(
+            l.order_index || 1,
+            l.title || '',
+            lQs,
+            true
+          );
+          return {
+            id: l.id,
+            nodeId: n.id,
+            title: l.title,
+            displayId: l.display_id,
+            orderIndex: l.order_index || 1,
+            slot,
+            initialCount: lQs.length,
+            currentCount: lQs.length,
+            subjectCounts: subjCounts,
+            hasSlotCollision: completion.hasSlotCollision,
+            isNew: false,
+          };
+        });
 
         return {
           id: n.id,
           unitId: u.id,
           title: n.title,
           displayId: n.display_id,
+          nodeType: completion.status === 'special' ? (n.node_type || 'milestone') : completion.targetDbNodeType,
+          initialNodeType: (n.node_type || '').trim(),
           orderIndex: n.order_index || 1,
-          subject: inferNodeSubject(n, nodeAllQs),
+          initialOrderIndex: n.order_index || 1,
+          isSpecial,
+          initialComplete: completion.status === 'complete',
+          lessons: simLessons,
           isNew: false,
-          lessons: nodeLessons.map((l) => {
-            const c = lessonCountMap.get(l.id) || 0;
-            return {
-              id: l.id,
-              nodeId: n.id,
-              title: l.title,
-              displayId: l.display_id,
-              orderIndex: l.order_index || 1,
-              initialCount: c,
-              currentCount: c,
-              isNew: false,
-            };
-          }),
+          wasTouched: false,
         };
       });
 
@@ -640,13 +1066,14 @@ export function planIncrementalCurriculumFit(
       };
     });
 
-  // Merge incoming questions with any waiting-pool questions matching incoming buckets
-  const combinedQueue: (IncomingCurriculumQuestion & {
+  // Prepare incoming queue + matching waiting pool items
+  type EnrichedQueueItem = IncomingCurriculumQuestion & {
     resolvedSubject: SubjectKey;
     resolvedDifficulty: DifficultyLevel;
     resolvedTier: CurriculumTier;
     targetUnitKey: string;
-  })[] = [];
+  };
+  const combinedQueue: EnrichedQueueItem[] = [];
 
   for (const item of incomingQuestions) {
     const subj = normalizeSubject(item.subject, item.questionText);
@@ -655,7 +1082,7 @@ export function planIncrementalCurriculumFit(
       routingStrategy === 'single_unit' ? 'custom' : resolveDifficultyTier(diff);
     const targetUnitKey =
       routingStrategy === 'single_unit'
-        ? (options?.manualUnitTitle?.trim() || item.unitTitle?.trim() || 'Custom Unit')
+        ? options?.manualUnitTitle?.trim() || item.unitTitle?.trim() || 'Custom Unit'
         : tier;
 
     combinedQueue.push({
@@ -669,10 +1096,7 @@ export function planIncrementalCurriculumFit(
 
   let reclaimedWaitingPool = 0;
   if (waitingPoolRecords.length > 0 && combinedQueue.length > 0) {
-    const activeBucketKeys = new Set(
-      combinedQueue.map((q) => `${q.targetUnitKey}:::${q.resolvedSubject}`)
-    );
-
+    const activeUnitKeys = new Set(combinedQueue.map((q) => q.targetUnitKey));
     for (const wq of waitingPoolRecords) {
       const subj = normalizeSubject(
         wq.content?.waiting_subject || wq.content?.subject_tag || '',
@@ -683,11 +1107,11 @@ export function planIncrementalCurriculumFit(
         routingStrategy === 'single_unit' ? 'custom' : resolveDifficultyTier(diff);
       const targetUnitKey =
         routingStrategy === 'single_unit'
-          ? (options?.manualUnitTitle?.trim() || 'Custom Unit')
+          ? options?.manualUnitTitle?.trim() || 'Custom Unit'
           : tier;
 
-      if (activeBucketKeys.has(`${targetUnitKey}:::${subj}`)) {
-        reclaimedWaitingPool++;
+      if (activeUnitKeys.has(targetUnitKey)) {
+        reclaimedWaitingPool += 1;
         combinedQueue.push({
           tempId: `waiting_${wq.id}`,
           existingQuestionId: wq.id,
@@ -704,44 +1128,44 @@ export function planIncrementalCurriculumFit(
     }
   }
 
-  // Group into ordered buckets
-  const bucketMap = new Map<
+  // Group into Tier buckets (Beginner -> Standard -> Mastery -> Custom)
+  const tierBucketMap = new Map<
     string,
     {
       targetUnitKey: string;
       tier: CurriculumTier;
-      subject: SubjectKey;
-      items: typeof combinedQueue;
+      bySubject: Record<SubjectKey, EnrichedQueueItem[]>;
     }
   >();
 
   for (const item of combinedQueue) {
-    const key = `${item.targetUnitKey}:::${item.resolvedSubject}`;
-    if (!bucketMap.has(key)) {
-      bucketMap.set(key, {
+    if (!tierBucketMap.has(item.targetUnitKey)) {
+      tierBucketMap.set(item.targetUnitKey, {
         targetUnitKey: item.targetUnitKey,
         tier: item.resolvedTier,
-        subject: item.resolvedSubject,
-        items: [],
+        bySubject: { marathi: [], gk: [], maths: [], reasoning: [] },
       });
     }
-    bucketMap.get(key)!.items.push(item);
+    tierBucketMap.get(item.targetUnitKey)!.bySubject[item.resolvedSubject].push(item);
   }
 
-  const orderedBuckets = Array.from(bucketMap.values()).sort((a, b) => {
-    const tDiff = getTierPriority(a.tier) - getTierPriority(b.tier);
-    if (tDiff !== 0) return tDiff;
-    return SUBJECT_ORDER.indexOf(a.subject) - SUBJECT_ORDER.indexOf(b.subject);
-  });
+  const orderedTierBuckets = Array.from(tierBucketMap.values()).sort(
+    (a, b) => getTierPriority(a.tier) - getTierPriority(b.tier)
+  );
 
   const unitsToCreate: FitPlanUnitCreate[] = [];
   const nodesToCreate: FitPlanNodeCreate[] = [];
+  const nodesToUpdate: FitPlanNodeUpdate[] = [];
   const lessonsToCreate: FitPlanLessonCreate[] = [];
+  const lessonsToUpdate: FitPlanLessonUpdate[] = [];
   const assignments: FitPlanQuestionAssignment[] = [];
   const waitingPoolRows: IncrementalFitPlan['waitingPoolRows'] = [];
   const operations: FitPlanOperationSummary[] = [];
+  const promotedNodeIds: string[] = [];
+  const promotedNodeTitles: string[] = [];
 
   const originalOrderByExistingUnitId = new Map(simUnits.map((u) => [u.id, u.orderIndex]));
+  const touchedUnitIds = new Set<string>();
   let seqCounter = 0;
 
   const doesUnitBelongToBucket = (u: SimUnit, bucketKey: string, tier: CurriculumTier): boolean => {
@@ -756,12 +1180,33 @@ export function planIncrementalCurriculumFit(
     return u.tier === tier;
   };
 
-  const insertNewUnitForBucket = (bucketKey: string, tier: CurriculumTier, subject: SubjectKey): SimUnit => {
+  const evaluateSimNodeComplete = (node: SimNode): boolean => {
+    if (node.isSpecial || node.lessons.length !== lessonsPerNode) return false;
+    const slotCounts = new Map<LessonSlotSubject, SimLesson[]>();
+    for (const l of node.lessons) {
+      const list = slotCounts.get(l.slot) || [];
+      list.push(l);
+      slotCounts.set(l.slot, list);
+    }
+    for (let idx = 0; idx < 4; idx++) {
+      const subj = SUBJECT_ORDER[idx];
+      const matches = slotCounts.get(subj) || [];
+      if (matches.length !== 1) return false;
+      const lesson = matches[0];
+      if (lesson.currentCount !== qPerLesson || lesson.subjectCounts[subj] !== qPerLesson) {
+        return false;
+      }
+    }
+    const mixedMatches = slotCounts.get('mixed') || [];
+    if (mixedMatches.length !== 1) return false;
+    const boss = mixedMatches[0];
+    if (boss.currentCount !== qPerLesson) return false;
+    return SUBJECT_ORDER.every((s) => (mixedQuotas[s] > 0 ? boss.subjectCounts[s] >= 1 : true));
+  };
+
+  const insertNewUnitForBucket = (bucketKey: string, tier: CurriculumTier): SimUnit => {
     const matchingExistingUnits = simUnits.filter((u) => doesUnitBelongToBucket(u, bucketKey, tier));
-    const baseTitle =
-      tier === 'custom'
-        ? bucketKey.trim()
-        : getTierBaseUnitTitle(tier);
+    const baseTitle = tier === 'custom' ? bucketKey.trim() : getTierBaseUnitTitle(tier);
     const usedUnitTitles = new Set(simUnits.map((u) => u.title.trim().toLowerCase()));
 
     let unitTitle = baseTitle;
@@ -774,7 +1219,6 @@ export function planIncrementalCurriculumFit(
       }
     }
 
-    // Insert right after the last unit of this tier (or at end if custom/none exist yet), shifting downstream order_index values cleanly
     let insertAtArrayIdx = simUnits.length;
     if (tier !== 'custom') {
       const tierPriority = getTierPriority(tier);
@@ -792,10 +1236,8 @@ export function planIncrementalCurriculumFit(
 
     const prevOrder = insertAtArrayIdx > 0 ? simUnits[insertAtArrayIdx - 1].orderIndex : 0;
     const newOrderIndex = prevOrder + 1;
-
-    // Bump all subsequent units forward so strict ordering is preserved
     for (let i = insertAtArrayIdx; i < simUnits.length; i++) {
-      simUnits[i].orderIndex = simUnits[i].orderIndex + 1;
+      simUnits[i].orderIndex += 1;
     }
 
     const displayId = allocateUniqueUnitDisplayId(usedUnitDisplayIds, newOrderIndex);
@@ -805,14 +1247,18 @@ export function planIncrementalCurriculumFit(
       id: tempUnitId,
       title: unitTitle,
       displayId,
-      themeColor: SUBJECT_CATALOG[subject].themeColor,
+      themeColor: tier === 'custom' ? '#4f46e5' : DIFFICULTY_RUBRIC[tier === 'beginner' ? 1 : tier === 'standard' ? 3 : 4].unitTitle.includes('Unit') ? '#58CC02' : '#4f46e5',
       orderIndex: newOrderIndex,
       tier,
       nodes: [],
       isNew: true,
     };
+    if (tier === 'standard') newUnit.themeColor = '#1CB0F6';
+    else if (tier === 'mastery') newUnit.themeColor = '#CE82FF';
+    else if (tier === 'beginner') newUnit.themeColor = '#58CC02';
 
     simUnits.splice(insertAtArrayIdx, 0, newUnit);
+    touchedUnitIds.add(newUnit.id);
     unitsToCreate.push({
       tempUnitId,
       title: unitTitle,
@@ -824,8 +1270,8 @@ export function planIncrementalCurriculumFit(
     operations.push({
       kind: 'new_unit',
       unitTitle,
-      nodeTitle: SUBJECT_CATALOG[subject].marathiLabel,
-      subject,
+      nodeTitle: baseTitle,
+      subject: 'mixed',
       tier,
       beforeCount: 0,
       addedCount: 0,
@@ -836,25 +1282,56 @@ export function planIncrementalCurriculumFit(
     return newUnit;
   };
 
-  for (const bucket of orderedBuckets) {
-    const sortedItems = sortQuestionsEasyToHard(
-      bucket.items.map((item, idx) => ({
-        ...item,
-        difficultyLevel: item.resolvedDifficulty,
-        questionNumber: idx + 1,
-      }))
-    );
+  for (const bucket of orderedTierBuckets) {
+    const sortedBySubject: Record<SubjectKey, EnrichedQueueItem[]> = {
+      marathi: sortQuestionsEasyToHard(
+        bucket.bySubject.marathi.map((q, idx) => ({
+          ...q,
+          difficultyLevel: q.resolvedDifficulty,
+          questionNumber: idx + 1,
+        }))
+      ),
+      gk: sortQuestionsEasyToHard(
+        bucket.bySubject.gk.map((q, idx) => ({
+          ...q,
+          difficultyLevel: q.resolvedDifficulty,
+          questionNumber: idx + 1,
+        }))
+      ),
+      maths: sortQuestionsEasyToHard(
+        bucket.bySubject.maths.map((q, idx) => ({
+          ...q,
+          difficultyLevel: q.resolvedDifficulty,
+          questionNumber: idx + 1,
+        }))
+      ),
+      reasoning: sortQuestionsEasyToHard(
+        bucket.bySubject.reasoning.map((q, idx) => ({
+          ...q,
+          difficultyLevel: q.resolvedDifficulty,
+          questionNumber: idx + 1,
+        }))
+      ),
+    };
+    const cursors: Record<SubjectKey, number> = { marathi: 0, gk: 0, maths: 0, reasoning: 0 };
+    const remainingOf = (s: SubjectKey) => sortedBySubject[s].length - cursors[s];
+    const hasRemaining = () => SUBJECT_ORDER.some((s) => remainingOf(s) > 0);
 
-    let cursor = 0;
-
-    // Helper: assign `slice` questions into a specific lesson (existing or new)
-    const assignIntoLesson = (unit: SimUnit, node: SimNode, lesson: SimLesson, countToTake: number) => {
+    const assignIntoLesson = (
+      unit: SimUnit,
+      node: SimNode,
+      lesson: SimLesson,
+      itemsToTake: EnrichedQueueItem[],
+      slotSubject: LessonSlotSubject
+    ) => {
+      if (itemsToTake.length === 0) return;
       const before = lesson.currentCount;
-      const take = sortedItems.slice(cursor, cursor + countToTake);
-      cursor += take.length;
-      lesson.currentCount += take.length;
+      lesson.currentCount += itemsToTake.length;
+      node.wasTouched = true;
+      touchedUnitIds.add(unit.id);
 
-      for (const q of take) {
+      for (const q of itemsToTake) {
+        lesson.subjectCounts[q.resolvedSubject] += 1;
         assignments.push({
           questionTempId: q.tempId,
           existingQuestionId: q.existingQuestionId,
@@ -870,7 +1347,7 @@ export function planIncrementalCurriculumFit(
           isNewUnit: unit.isNew,
           slotBefore: before,
           slotAfter: lesson.currentCount,
-          subject: bucket.subject,
+          subject: q.resolvedSubject,
           difficultyLevel: q.resolvedDifficulty,
           tier: bucket.tier,
         });
@@ -881,143 +1358,237 @@ export function planIncrementalCurriculumFit(
         unitTitle: unit.title,
         nodeTitle: node.title,
         lessonTitle: lesson.title,
-        subject: bucket.subject,
+        subject: slotSubject,
         tier: bucket.tier,
         beforeCount: before,
-        addedCount: take.length,
+        addedCount: itemsToTake.length,
         afterCount: lesson.currentCount,
         targetCapacity: qPerLesson,
       });
     };
 
-    const canAllocateRemainingChunk = (remainingLen: number): number => {
-      if (remainingLen <= 0) return 0;
-      if (remainingLen >= qPerLesson) return qPerLesson;
-      return holdIncompleteTail ? 0 : remainingLen;
+    const ensureLessonForSlot = (
+      unit: SimUnit,
+      node: SimNode,
+      slotOrder: 1 | 2 | 3 | 4 | 5
+    ): SimLesson | null => {
+      const def = getLessonSlotDefinition(slotOrder);
+      const existing = node.lessons.find((l) => l.slot === def.slotType);
+      if (existing) return existing;
+      if (node.lessons.length >= lessonsPerNode) return null;
+
+      // Keep canonical slot ordering cleanly (avoid duplicate orderIndex inside this node)
+      const usedOrders = new Set(node.lessons.map((l) => l.orderIndex));
+      let chosenOrder = slotOrder;
+      while (usedOrders.has(chosenOrder)) {
+        chosenOrder += 1;
+      }
+
+      const displayId = allocateUniqueChildDisplayId(
+        node.displayId,
+        usedLessonDisplayIds,
+        chosenOrder
+      );
+      seqCounter += 1;
+      const tempLessonId = `new_lesson_${seqCounter}`;
+      const createdLesson: SimLesson = {
+        id: tempLessonId,
+        nodeId: node.id,
+        title: def.title,
+        displayId,
+        orderIndex: chosenOrder,
+        slot: def.slotType,
+        initialCount: 0,
+        currentCount: 0,
+        subjectCounts: { marathi: 0, gk: 0, maths: 0, reasoning: 0 },
+        hasSlotCollision: false,
+        isNew: true,
+      };
+      node.lessons.push(createdLesson);
+      node.wasTouched = true;
+      touchedUnitIds.add(unit.id);
+      lessonsToCreate.push({
+        tempLessonId,
+        nodeId: node.id,
+        isNewNode: node.isNew,
+        unitId: unit.id,
+        unitTitle: unit.title,
+        nodeTitle: node.title,
+        title: def.title,
+        displayId,
+        orderIndex: chosenOrder,
+        subject: def.slotType,
+        tier: bucket.tier,
+      });
+      return createdLesson;
     };
 
-    // --- PHASE 1: Fill existing matching Subject Nodes (incomplete lessons < qPerLesson FIRST, then missing lessons < lessonsPerNode) ---
-    const matchingUnits = simUnits.filter((u) => doesUnitBelongToBucket(u, bucket.targetUnitKey, bucket.tier));
+    // --- PHASE 1: Fill & Promote Existing Incomplete Nodes FIRST (closest to 125/125 goes first!) ---
+    const matchingUnits = simUnits.filter((u) =>
+      doesUnitBelongToBucket(u, bucket.targetUnitKey, bucket.tier)
+    );
+    const incompleteCandidates: { unit: SimUnit; node: SimNode; totalQs: number }[] = [];
+    for (const u of matchingUnits) {
+      for (const n of u.nodes) {
+        if (n.isSpecial || evaluateSimNodeComplete(n)) continue;
+        const totalQs = n.lessons.reduce((sum, l) => sum + l.currentCount, 0);
+        incompleteCandidates.push({ unit: u, node: n, totalQs });
+      }
+    }
+    // Descending by totalQs => node missing the fewest questions promotes fastest!
+    incompleteCandidates.sort((a, b) => b.totalQs - a.totalQs);
 
-    for (const unit of matchingUnits) {
-      if (cursor >= sortedItems.length) break;
-      const subjectNodes = unit.nodes.filter((n) => n.subject === bucket.subject);
+    for (const { unit, node } of incompleteCandidates) {
+      if (!hasRemaining()) break;
 
-      for (const node of subjectNodes) {
-        if (cursor >= sortedItems.length) break;
+      // 1A: Fill Slots 1..4 per subject on this incomplete node
+      for (let slotIdx = 0; slotIdx < Math.min(4, lessonsPerNode); slotIdx++) {
+        const subj = SUBJECT_ORDER[slotIdx];
+        if (remainingOf(subj) <= 0) continue;
 
-        // 1A: Top up existing underfilled lessons (< qPerLesson)
-        for (const lesson of node.lessons) {
-          if (cursor >= sortedItems.length) break;
-          if (lesson.currentCount < qPerLesson) {
-            const room = qPerLesson - lesson.currentCount;
-            const toTake = Math.min(room, sortedItems.length - cursor);
-            // Note: ALWAYS top up an ALREADY-existing incomplete lesson even in wait-pool mode if it brings it closer to 25 (or completes it)
+        const existingLesson = node.lessons.find((l) => l.slot === subj);
+        if (existingLesson) {
+          if (existingLesson.currentCount < qPerLesson) {
+            const room = qPerLesson - existingLesson.currentCount;
+            const take = sortedBySubject[subj].slice(cursors[subj], cursors[subj] + room);
+            cursors[subj] += take.length;
+            assignIntoLesson(unit, node, existingLesson, take, subj);
+          }
+        } else if (node.lessons.length < lessonsPerNode) {
+          if (holdIncompleteTail && remainingOf(subj) < qPerLesson) continue;
+          const slotLesson = ensureLessonForSlot(unit, node, (slotIdx + 1) as 1 | 2 | 3 | 4);
+          if (slotLesson) {
+            const take = sortedBySubject[subj].slice(cursors[subj], cursors[subj] + qPerLesson);
+            cursors[subj] += take.length;
+            assignIntoLesson(unit, node, slotLesson, take, subj);
+          }
+        }
+      }
+
+      // 1B: Fill Slot 5 (Mixed Boss) on the SAME node cleanly within 6/6/7/6 quotas
+      if (lessonsPerNode >= 5 && hasRemaining()) {
+        const existingBoss = node.lessons.find((l) => l.slot === 'mixed');
+        const currentCounts: Record<SubjectKey, number> = existingBoss
+          ? { ...existingBoss.subjectCounts }
+          : { marathi: 0, gk: 0, maths: 0, reasoning: 0 };
+        const currentTotal = existingBoss ? existingBoss.currentCount : 0;
+
+        if (currentTotal < qPerLesson) {
+          const batchForBoss: EnrichedQueueItem[] = [];
+          const simulatedSubjects = new Set<SubjectKey>(
+            SUBJECT_ORDER.filter((s) => currentCounts[s] > 0)
+          );
+          let bossRoomLeft = qPerLesson - currentTotal;
+
+          for (const subj of SUBJECT_ORDER) {
+            if (bossRoomLeft <= 0 || remainingOf(subj) <= 0) continue;
+            const quotaRoom = Math.max(0, mixedQuotas[subj] - currentCounts[subj]);
+            const toTake = Math.min(quotaRoom, bossRoomLeft, remainingOf(subj));
             if (toTake > 0) {
-              assignIntoLesson(unit, node, lesson, toTake);
+              simulatedSubjects.add(subj);
+              const slice = sortedBySubject[subj].slice(cursors[subj], cursors[subj] + toTake);
+              cursors[subj] += slice.length;
+              bossRoomLeft -= slice.length;
+              batchForBoss.push(...slice);
+            }
+          }
+
+          if (batchForBoss.length > 0) {
+            const canCreateBoss =
+              Boolean(existingBoss) ||
+              (node.lessons.length < lessonsPerNode &&
+                simulatedSubjects.size >= 2 &&
+                (!holdIncompleteTail || currentTotal + batchForBoss.length >= qPerLesson));
+            if (canCreateBoss) {
+              const targetBoss =
+                existingBoss || ensureLessonForSlot(unit, node, 5);
+              if (targetBoss) {
+                const orderedBossBatch = sortQuestionsEasyToHard(
+                  batchForBoss.map((q, idx) => ({
+                    ...q,
+                    difficultyLevel: q.resolvedDifficulty,
+                    questionNumber: idx + 1,
+                  }))
+                );
+                assignIntoLesson(unit, node, targetBoss, orderedBossBatch, 'mixed');
+              } else {
+                // Roll back cursors if couldn't allocate slot
+                for (const item of batchForBoss) {
+                  cursors[item.resolvedSubject] -= 1;
+                }
+              }
+            } else {
+              // Roll back cursors so those questions wait cleanly or start a dedicated node
+              for (const item of batchForBoss) {
+                cursors[item.resolvedSubject] -= 1;
+              }
             }
           }
         }
+      }
 
-        // 1B: Add missing lessons up to lessonsPerNode inside this existing node
-        while (cursor < sortedItems.length && node.lessons.length < lessonsPerNode) {
-          const takeCount = canAllocateRemainingChunk(sortedItems.length - cursor);
-          if (takeCount === 0) break;
-
-          const nextLessonOrder =
-            node.lessons.length > 0
-              ? Math.max(...node.lessons.map((l) => l.orderIndex)) + 1
-              : 1;
-          const displayId = allocateUniqueChildDisplayId(
-            node.displayId,
-            usedLessonDisplayIds,
-            nextLessonOrder
-          );
-          const title = buildStandardLessonTitle(node.lessons.length + 1);
-          seqCounter += 1;
-          const tempLessonId = `new_lesson_${seqCounter}`;
-          const newLesson: SimLesson = {
-            id: tempLessonId,
-            nodeId: node.id,
-            title,
-            displayId,
-            orderIndex: nextLessonOrder,
-            initialCount: 0,
-            currentCount: 0,
-            isNew: true,
-          };
-          node.lessons.push(newLesson);
-          lessonsToCreate.push({
-            tempLessonId,
-            nodeId: node.id,
-            isNewNode: node.isNew,
-            unitId: unit.id,
-            unitTitle: unit.title,
-            nodeTitle: node.title,
-            title,
-            displayId,
-            orderIndex: nextLessonOrder,
-            subject: bucket.subject,
-            tier: bucket.tier,
-          });
-          assignIntoLesson(unit, node, newLesson, takeCount);
-        }
+      // Check immediate promotion status
+      if (!node.initialComplete && evaluateSimNodeComplete(node)) {
+        node.nodeType = 'complete';
       }
     }
 
-    // --- PHASE 2: Create new Nodes inside incomplete Units (< nodesPerUnit) or overflow into new Units ---
-    while (cursor < sortedItems.length) {
-      const remainingLen = sortedItems.length - cursor;
-      const neededForFirstLesson = canAllocateRemainingChunk(remainingLen);
-      if (neededForFirstLesson === 0) {
-        // Hold remaining < qPerLesson questions safely in Waiting Pool
-        const held = sortedItems.slice(cursor);
-        for (const h of held) {
-          waitingPoolRows.push({
-            questionTempId: h.tempId,
-            existingQuestionId: h.existingQuestionId,
-            subject: bucket.subject,
-            tier: bucket.tier,
-            difficultyLevel: h.resolvedDifficulty,
-          });
+    // --- PHASE 2: Create New Nodes (Complete Nodes FIRST while all 4 subjects suffice, else Incomplete) ---
+    while (hasRemaining()) {
+      const canFillAtLeastOneFull25Lesson = SUBJECT_ORDER.some((s) => remainingOf(s) >= qPerLesson);
+      if (holdIncompleteTail && !canFillAtLeastOneFull25Lesson) {
+        for (const subj of SUBJECT_ORDER) {
+          const held = sortedBySubject[subj].slice(cursors[subj]);
+          cursors[subj] = sortedBySubject[subj].length;
+          for (const h of held) {
+            waitingPoolRows.push({
+              questionTempId: h.tempId,
+              existingQuestionId: h.existingQuestionId,
+              subject: subj,
+              tier: bucket.tier,
+              difficultyLevel: h.resolvedDifficulty,
+            });
+          }
+          if (held.length > 0) {
+            operations.push({
+              kind: 'waiting_pool',
+              unitTitle:
+                bucket.tier === 'custom'
+                  ? bucket.targetUnitKey
+                  : getTierBaseUnitTitle(bucket.tier),
+              nodeTitle: SUBJECT_CATALOG[subj].marathiLabel,
+              subject: subj,
+              tier: bucket.tier,
+              beforeCount: 0,
+              addedCount: held.length,
+              afterCount: held.length,
+              targetCapacity: qPerLesson,
+            });
+          }
         }
-        operations.push({
-          kind: 'waiting_pool',
-          unitTitle:
-            bucket.tier === 'custom'
-              ? bucket.targetUnitKey
-              : getTierBaseUnitTitle(bucket.tier),
-          nodeTitle: SUBJECT_CATALOG[bucket.subject].marathiLabel,
-          subject: bucket.subject,
-          tier: bucket.tier,
-          beforeCount: 0,
-          addedCount: held.length,
-          afterCount: held.length,
-          targetCapacity: qPerLesson,
-        });
-        cursor = sortedItems.length;
         break;
       }
 
-      // Find earliest matching Unit with < nodesPerUnit nodes
+      const willFormComplete =
+        lessonsPerNode >= 5 &&
+        SUBJECT_ORDER.every((s) => remainingOf(s) >= qPerLesson + mixedQuotas[s]);
+
       let targetUnit = simUnits.find(
         (u) => doesUnitBelongToBucket(u, bucket.targetUnitKey, bucket.tier) && u.nodes.length < nodesPerUnit
       );
       if (!targetUnit) {
-        targetUnit = insertNewUnitForBucket(bucket.targetUnitKey, bucket.tier, bucket.subject);
+        targetUnit = insertNewUnitForBucket(bucket.targetUnitKey, bucket.tier);
       }
 
-      const existingSubjectNodesInTier = simUnits
+      const totalTierNodes = simUnits
         .filter((u) => doesUnitBelongToBucket(u, bucket.targetUnitKey, bucket.tier))
-        .flatMap((u) => u.nodes)
-        .filter((n) => n.subject === bucket.subject);
-
-      const nodeTitle = buildNextSubjectNodeTitle(
-        bucket.subject,
-        existingSubjectNodesInTier,
-        targetUnit.nodes
+        .reduce((acc, u) => acc + u.nodes.filter((n) => !n.isSpecial).length, 0);
+      const checkpointNum = totalTierNodes + 1;
+      const nodeTitle = buildMultiSubjectNodeTitle(
+        bucket.tier,
+        checkpointNum,
+        bucket.targetUnitKey
       );
-
       const nextNodeOrder =
         targetUnit.nodes.length > 0
           ? Math.max(...targetUnit.nodes.map((n) => n.orderIndex)) + 1
@@ -1034,30 +1605,38 @@ export function planIncrementalCurriculumFit(
         unitId: targetUnit.id,
         title: nodeTitle,
         displayId: nodeDisplayId,
+        nodeType: willFormComplete ? 'complete' : 'incomplete',
+        initialNodeType: willFormComplete ? 'complete' : 'incomplete',
         orderIndex: nextNodeOrder,
-        subject: bucket.subject,
+        initialOrderIndex: nextNodeOrder,
+        isSpecial: false,
+        initialComplete: willFormComplete,
         lessons: [],
         isNew: true,
+        wasTouched: true,
       };
       targetUnit.nodes.push(newNode);
-      nodesToCreate.push({
+      touchedUnitIds.add(targetUnit.id);
+
+      const newNodeCreateEntry: FitPlanNodeCreate = {
         tempNodeId,
         unitId: targetUnit.id,
         isNewUnit: targetUnit.isNew,
         title: nodeTitle,
         displayId: nodeDisplayId,
-        nodeType: 'learning',
-        iconName: 'star',
+        nodeType: newNode.nodeType,
+        iconName: willFormComplete ? 'star' : 'clock',
         animationPreset: 'heartbeat',
         orderIndex: nextNodeOrder,
-        subject: bucket.subject,
+        subject: 'marathi',
         tier: bucket.tier,
-      });
+      };
+      nodesToCreate.push(newNodeCreateEntry);
       operations.push({
         kind: 'new_node',
         unitTitle: targetUnit.title,
         nodeTitle,
-        subject: bucket.subject,
+        subject: 'mixed',
         tier: bucket.tier,
         beforeCount: 0,
         addedCount: 0,
@@ -1065,62 +1644,143 @@ export function planIncrementalCurriculumFit(
         targetCapacity: lessonsPerNode,
       });
 
-      while (cursor < sortedItems.length && newNode.lessons.length < lessonsPerNode) {
-        const takeCount = canAllocateRemainingChunk(sortedItems.length - cursor);
-        if (takeCount === 0) break;
+      // Fill dedicated Slots 1..4 on this new node
+      for (let slotIdx = 0; slotIdx < Math.min(4, lessonsPerNode); slotIdx++) {
+        const subj = SUBJECT_ORDER[slotIdx];
+        const rem = remainingOf(subj);
+        if (rem <= 0) continue;
+        if (holdIncompleteTail && rem < qPerLesson) continue;
 
-        const lessonOrder = newNode.lessons.length + 1;
-        const lessonDisplayId = allocateUniqueChildDisplayId(
-          newNode.displayId,
-          usedLessonDisplayIds,
-          lessonOrder
-        );
-        const lessonTitle = buildStandardLessonTitle(lessonOrder);
-        seqCounter += 1;
-        const tempLessonId = `new_lesson_${seqCounter}`;
-        const newLesson: SimLesson = {
-          id: tempLessonId,
-          nodeId: newNode.id,
-          title: lessonTitle,
-          displayId: lessonDisplayId,
-          orderIndex: lessonOrder,
-          initialCount: 0,
-          currentCount: 0,
-          isNew: true,
-        };
-        newNode.lessons.push(newLesson);
-        lessonsToCreate.push({
-          tempLessonId,
-          nodeId: newNode.id,
-          isNewNode: true,
-          unitId: targetUnit.id,
-          unitTitle: targetUnit.title,
-          nodeTitle: newNode.title,
-          title: lessonTitle,
-          displayId: lessonDisplayId,
-          orderIndex: lessonOrder,
-          subject: bucket.subject,
-          tier: bucket.tier,
-        });
-        assignIntoLesson(targetUnit, newNode, newLesson, takeCount);
+        const take = sortedBySubject[subj].slice(cursors[subj], cursors[subj] + qPerLesson);
+        cursors[subj] += take.length;
+        const lesson = ensureLessonForSlot(targetUnit, newNode, (slotIdx + 1) as 1 | 2 | 3 | 4);
+        if (lesson) {
+          assignIntoLesson(targetUnit, newNode, lesson, take, subj);
+        }
+      }
+
+      // Fill Slot 5 Mixed Boss on this new node if >= 2 subjects still have remaining Qs
+      if (lessonsPerNode >= 5) {
+        const remSubjs = SUBJECT_ORDER.filter((s) => remainingOf(s) > 0);
+        if (remSubjs.length >= 2) {
+          const bossPoolCheck = SUBJECT_ORDER.reduce(
+            (sum, s) => sum + Math.min(mixedQuotas[s], remainingOf(s)),
+            0
+          );
+          if (!holdIncompleteTail || bossPoolCheck >= qPerLesson) {
+            const bossBatch: EnrichedQueueItem[] = [];
+            for (const subj of SUBJECT_ORDER) {
+              if (remainingOf(subj) <= 0) continue;
+              const take = sortedBySubject[subj].slice(
+                cursors[subj],
+                cursors[subj] + mixedQuotas[subj]
+              );
+              cursors[subj] += take.length;
+              bossBatch.push(...take);
+            }
+            if (bossBatch.length > 0) {
+              const bossLesson = ensureLessonForSlot(targetUnit, newNode, 5);
+              if (bossLesson) {
+                const orderedBoss = sortQuestionsEasyToHard(
+                  bossBatch.map((q, idx) => ({
+                    ...q,
+                    difficultyLevel: q.resolvedDifficulty,
+                    questionNumber: idx + 1,
+                  }))
+                );
+                assignIntoLesson(targetUnit, newNode, bossLesson, orderedBoss, 'mixed');
+              }
+            }
+          }
+        }
+      }
+
+      // Update exact completion classification
+      const actuallyComplete = evaluateSimNodeComplete(newNode);
+      newNode.nodeType = actuallyComplete ? 'complete' : 'incomplete';
+      newNodeCreateEntry.nodeType = newNode.nodeType;
+      newNodeCreateEntry.iconName = actuallyComplete ? 'star' : 'clock';
+
+      // Safety guard: if nothing was taken inside this loop (e.g. holdIncompleteTail left <25 Qs), avoid infinite loop
+      if (newNode.lessons.length === 0) {
+        targetUnit.nodes.pop();
+        nodesToCreate.pop();
+        operations.pop();
+        break;
       }
     }
+  }
+
+  // --- PHASE 3: Auto-Promote & Order Complete Nodes BEFORE Incomplete Nodes Inside Touched Units ---
+  for (const unit of simUnits) {
+    if (!touchedUnitIds.has(unit.id)) continue;
+
+    for (const node of unit.nodes) {
+      if (node.isSpecial) continue;
+      const nowComplete = evaluateSimNodeComplete(node);
+      const desiredType = nowComplete ? 'complete' : 'incomplete';
+      node.nodeType = desiredType;
+
+      if (!node.isNew && !node.initialComplete && nowComplete) {
+        promotedNodeIds.push(node.id);
+        promotedNodeTitles.push(node.title);
+        operations.push({
+          kind: 'promote_node',
+          unitTitle: unit.title,
+          nodeTitle: node.title,
+          subject: 'mixed',
+          tier: unit.tier,
+          beforeCount: node.lessons.reduce((s, l) => s + l.initialCount, 0),
+          addedCount:
+            node.lessons.reduce((s, l) => s + l.currentCount, 0) -
+            node.lessons.reduce((s, l) => s + l.initialCount, 0),
+          afterCount: STRICT_LESSONS_PER_NODE * qPerLesson,
+          targetCapacity: STRICT_LESSONS_PER_NODE * qPerLesson,
+        });
+      }
+    }
+
+    // Reorder: Complete -> Incomplete -> Special Milestone/Reward
+    const completeGroup = unit.nodes.filter((n) => !n.isSpecial && n.nodeType === 'complete');
+    const incompleteGroup = unit.nodes.filter((n) => !n.isSpecial && n.nodeType !== 'complete');
+    const specialGroup = unit.nodes.filter((n) => n.isSpecial);
+    const reordered = [...completeGroup, ...incompleteGroup, ...specialGroup];
+
+    reordered.forEach((node, idx) => {
+      const targetOrder = idx + 1;
+      node.orderIndex = targetOrder;
+      if (node.isNew) {
+        const entry = nodesToCreate.find((c) => c.tempNodeId === node.id);
+        if (entry) entry.orderIndex = targetOrder;
+      } else if (
+        node.initialNodeType !== node.nodeType ||
+        node.initialOrderIndex !== targetOrder
+      ) {
+        nodesToUpdate.push({
+          id: node.id,
+          nodeType: node.nodeType,
+          orderIndex: targetOrder,
+        });
+      }
+    });
   }
 
   const unitsToShift = simUnits
     .filter((u) => !u.isNew && originalOrderByExistingUnitId.get(u.id) !== u.orderIndex)
     .map((u) => ({ id: u.id, newOrderIndex: u.orderIndex }));
 
-  const toppedUpLessonIds = new Set(
-    assignments.filter((a) => a.isTopUp).map((a) => a.lessonId)
-  );
+  const toppedUpLessonIds = new Set(assignments.filter((a) => a.isTopUp).map((a) => a.lessonId));
 
   return {
     unitsToShift,
     unitsToCreate,
     nodesToCreate,
+    nodesToUpdate,
     lessonsToCreate,
+    lessonsToUpdate,
     assignments,
+    promotedNodeIds,
+    promotedNodeTitles,
     waitingPoolRows,
     operations,
     stats: {
@@ -1132,16 +1792,20 @@ export function planIncrementalCurriculumFit(
       createdLessonsCount: lessonsToCreate.length,
       createdNodesCount: nodesToCreate.length,
       createdUnitsCount: unitsToCreate.length,
+      promotedNodesCount: promotedNodeIds.length,
     },
   };
 }
 
 /**
  * Pure deterministic Audit & Auto-Pack planner for EXISTING live DB rows:
- *  - Groups existing questions inside each (Tier Unit Zone, Subject) or inside a single selected node.
- *  - Sorts strictly Easy -> Hard (L1 -> L5).
- *  - Re-packs sequentially 25 Qs/Lesson, max 5 Lessons/Node, max 8 Nodes/Unit.
- *  - Reuses existing Lesson IDs & Node IDs in place where possible and cleans up 0-Q empty dummy lessons.
+ *  - Groups existing questions inside each Tier zone (Unit 1 Beginner, Unit 2 Standard, Unit 3 Mastery)
+ *    or inside a single selected Node (`scopeNodeId`).
+ *  - Builds Complete 5-Lesson Multi-Subject Nodes FIRST (L1 Marathi, L2 GK, L3 Maths, L4 Reasoning, L5 Mixed Boss),
+ *    tagged `node_type = 'complete'`.
+ *  - Packs uneven remainder cleanly into trailing `incomplete` Nodes (`node_type = 'incomplete'`)
+ *    preserving pure per-subject slots (`1..4`) and balanced Boss Mix (`5`).
+ *  - Reuses existing Node/Lesson UUIDs in place and deletes empty dummy slots ONLY after moving all questions out.
  */
 export function planDeterministicCurriculumRepair(
   snapshot: LiveCurriculumSnapshot,
@@ -1155,13 +1819,16 @@ export function planDeterministicCurriculumRepair(
   const qPerLesson = Math.max(1, options?.questionsPerLesson ?? STRICT_QUESTIONS_PER_LESSON);
   const lessonsPerNode = Math.max(1, options?.lessonsPerNode ?? STRICT_LESSONS_PER_NODE);
   const nodesPerUnit = Math.max(1, options?.nodesPerUnit ?? STRICT_NODES_PER_UNIT);
+  const mixedQuotas = getMixedSlotSubjectQuotas(qPerLesson);
 
   const usedUnitDisplayIds = new Set(snapshot.units.map((u) => u.display_id));
   const usedNodeDisplayIds = new Set(snapshot.nodes.map((n) => n.display_id));
   const usedLessonDisplayIds = new Set(snapshot.lessons.map((l) => l.display_id));
 
   const unitsToCreate: FitPlanUnitCreate[] = [];
+  const unitIdsToDelete: string[] = [];
   const nodesToCreate: FitPlanNodeCreate[] = [];
+  const nodesToUpdate: RepairCurriculumPlan['nodesToUpdate'] = [];
   const lessonsToCreate: FitPlanLessonCreate[] = [];
   const lessonsToUpdate: RepairCurriculumPlan['lessonsToUpdate'] = [];
   const lessonIdsToDelete: string[] = [];
@@ -1173,6 +1840,9 @@ export function planDeterministicCurriculumRepair(
   let full25LessonsAfter = 0;
   let partialLessonsAfter = 0;
   let totalQuestionsRepacked = 0;
+  let completeNodesAfter = 0;
+  let incompleteNodesAfter = 0;
+  let promotedNodesCount = 0;
 
   const questionsByLesson = new Map<string, DbQuestionRecord[]>();
   for (const q of snapshot.questions) {
@@ -1182,164 +1852,311 @@ export function planDeterministicCurriculumRepair(
     questionsByLesson.set(q.lesson_id, arr);
   }
 
-  const packStreamIntoNodes = (
-    sortedQs: DbQuestionRecord[],
-    existingNodesPool: {
-      node: DbNodeRecord;
-      existingLessons: DbLessonRecord[];
-    }[],
-    eligibleUnits: {
-      id: string;
-      title: string;
-      displayId: string;
-      orderIndex: number;
-      tier: CurriculumTier;
-      nodes: { title: string }[];
-    }[],
-    subject: SubjectKey,
-    createOverflowUnit: () => {
-      id: string;
-      title: string;
-      displayId: string;
-      orderIndex: number;
-      tier: CurriculumTier;
-      nodes: { title: string }[];
-    }
-  ) => {
-    totalQuestionsRepacked += sortedQs.length;
-    let cursor = 0;
-    let poolIdx = 0;
+  interface BuiltLessonSpec {
+    slotDef: (typeof MULTI_SUBJECT_LESSON_SLOTS)[number];
+    questions: DbQuestionRecord[];
+  }
+  interface BuiltNodeSpec {
+    nodeType: 'complete' | 'incomplete';
+    lessons: BuiltLessonSpec[];
+  }
 
-    const getNextNode = (): {
-      id: string;
-      unitId: string;
-      unitTitle: string;
-      title: string;
-      displayId: string;
-      existingLessons: DbLessonRecord[];
-      isNew: boolean;
-    } => {
-      while (poolIdx < existingNodesPool.length) {
-        const reused = existingNodesPool[poolIdx++];
-        const parentUnit =
-          eligibleUnits.find((u) => u.id === reused.node.unit_id) || eligibleUnits[0];
-        if (parentUnit) {
-          return {
-            id: reused.node.id,
-            unitId: parentUnit.id,
-            unitTitle: parentUnit.title,
-            title: reused.node.title,
-            displayId: reused.node.display_id,
-            existingLessons: [...reused.existingLessons].sort(
-              (a, b) => (a.order_index || 0) - (b.order_index || 0)
-            ),
-            isNew: false,
-          };
+  const buildMultiSubjectNodeSequence = (
+    rawQuestions: DbQuestionRecord[],
+    singleNodeMode: boolean
+  ): BuiltNodeSpec[] => {
+    const bySubj: Record<SubjectKey, DbQuestionRecord[]> = {
+      marathi: [],
+      gk: [],
+      maths: [],
+      reasoning: [],
+    };
+    for (const q of rawQuestions) {
+      const s = normalizeSubject(q.content?.subject_tag || '', q.content?.text);
+      bySubj[s].push(q);
+    }
+    const sortedBySubj: Record<SubjectKey, DbQuestionRecord[]> = {
+      marathi: sortQuestionsEasyToHard(
+        bySubj.marathi.map((q, idx) => ({
+          ...q,
+          difficultyLevel: normalizeDifficulty(q.content?.difficulty_level, 3),
+          questionNumber: idx + 1,
+        }))
+      ),
+      gk: sortQuestionsEasyToHard(
+        bySubj.gk.map((q, idx) => ({
+          ...q,
+          difficultyLevel: normalizeDifficulty(q.content?.difficulty_level, 3),
+          questionNumber: idx + 1,
+        }))
+      ),
+      maths: sortQuestionsEasyToHard(
+        bySubj.maths.map((q, idx) => ({
+          ...q,
+          difficultyLevel: normalizeDifficulty(q.content?.difficulty_level, 3),
+          questionNumber: idx + 1,
+        }))
+      ),
+      reasoning: sortQuestionsEasyToHard(
+        bySubj.reasoning.map((q, idx) => ({
+          ...q,
+          difficultyLevel: normalizeDifficulty(q.content?.difficulty_level, 3),
+          questionNumber: idx + 1,
+        }))
+      ),
+    };
+
+    const cursors: Record<SubjectKey, number> = { marathi: 0, gk: 0, maths: 0, reasoning: 0 };
+    const remOf = (s: SubjectKey) => sortedBySubj[s].length - cursors[s];
+    const hasRemaining = () => SUBJECT_ORDER.some((s) => remOf(s) > 0);
+    const canMakeComplete = () =>
+      lessonsPerNode >= 5 &&
+      SUBJECT_ORDER.every((s) => remOf(s) >= qPerLesson + mixedQuotas[s]);
+
+    const result: BuiltNodeSpec[] = [];
+
+    // 1. Complete Nodes FIRST
+    while (canMakeComplete()) {
+      const nodeLessons: BuiltLessonSpec[] = [];
+      for (let i = 0; i < 4; i++) {
+        const s = SUBJECT_ORDER[i];
+        const take = sortedBySubj[s].slice(cursors[s], cursors[s] + qPerLesson);
+        cursors[s] += take.length;
+        nodeLessons.push({ slotDef: getLessonSlotDefinition(i + 1), questions: take });
+      }
+      const bossRaw: DbQuestionRecord[] = [];
+      for (const s of SUBJECT_ORDER) {
+        const take = sortedBySubj[s].slice(cursors[s], cursors[s] + mixedQuotas[s]);
+        cursors[s] += take.length;
+        bossRaw.push(...take);
+      }
+      const bossSorted = sortQuestionsEasyToHard(
+        bossRaw.map((q, idx) => ({
+          ...q,
+          difficultyLevel: normalizeDifficulty(q.content?.difficulty_level, 3),
+          questionNumber: idx + 1,
+        }))
+      );
+      nodeLessons.push({ slotDef: getLessonSlotDefinition(5), questions: bossSorted });
+      result.push({ nodeType: 'complete', lessons: nodeLessons });
+    }
+
+    // 2. Incomplete Nodes SECOND (cleanly pack remaining Qs into L1..L4 and Boss Mix if >=2 subjects remain)
+    while (hasRemaining()) {
+      const nodeLessons: BuiltLessonSpec[] = [];
+      for (let i = 0; i < Math.min(4, lessonsPerNode); i++) {
+        const s = SUBJECT_ORDER[i];
+        if (remOf(s) <= 0) continue;
+        const take = sortedBySubj[s].slice(cursors[s], cursors[s] + qPerLesson);
+        cursors[s] += take.length;
+        nodeLessons.push({ slotDef: getLessonSlotDefinition(i + 1), questions: take });
+      }
+
+      if (lessonsPerNode >= 5) {
+        const remSubjs = SUBJECT_ORDER.filter((s) => remOf(s) > 0);
+        // Only fill Mixed Boss when >= 2 subjects remain so Boss stays a true 4-subject / multi-subject mix
+        if (remSubjs.length >= 2) {
+          const bossRaw: DbQuestionRecord[] = [];
+          for (const s of SUBJECT_ORDER) {
+            if (remOf(s) <= 0) continue;
+            const take = sortedBySubj[s].slice(cursors[s], cursors[s] + mixedQuotas[s]);
+            cursors[s] += take.length;
+            bossRaw.push(...take);
+          }
+          if (bossRaw.length > 0) {
+            const bossSorted = sortQuestionsEasyToHard(
+              bossRaw.map((q, idx) => ({
+                ...q,
+                difficultyLevel: normalizeDifficulty(q.content?.difficulty_level, 3),
+                questionNumber: idx + 1,
+              }))
+            );
+            nodeLessons.push({ slotDef: getLessonSlotDefinition(5), questions: bossSorted });
+          }
         }
       }
 
-      let targetUnit = eligibleUnits.find((u) => u.nodes.length < nodesPerUnit);
-      if (!targetUnit) {
-        targetUnit = createOverflowUnit();
-        eligibleUnits.push(targetUnit);
+      const isComplete =
+        nodeLessons.length === 5 &&
+        nodeLessons.every((l) => l.questions.length === qPerLesson) &&
+        SUBJECT_ORDER.every((s) =>
+          (nodeLessons[4]?.questions || []).some(
+            (q) => normalizeSubject(q.content?.subject_tag || '', q.content?.text) === s
+          )
+        );
+      result.push({ nodeType: isComplete ? 'complete' : 'incomplete', lessons: nodeLessons });
+    }
+
+    return result;
+  };
+
+  const applyBuiltNodesIntoUnits = (
+    builtSpecs: BuiltNodeSpec[],
+    reusableNodesPool: {
+      node: DbNodeRecord;
+      existingLessons: DbLessonRecord[];
+    }[],
+    targetUnits: {
+      id: string;
+      title: string;
+      displayId: string;
+      orderIndex: number;
+      tier: CurriculumTier;
+      specialNodesCount: number;
+      assignedLearningCount: number;
+    }[],
+    tier: CurriculumTier,
+    baseUnitTitle: string,
+    createOverflowUnit: () => (typeof targetUnits)[number],
+    scopePlacement?: {
+      primaryTitle: string;
+      primaryOrderIndex: number;
+      nextOverflowCheckpointStart: number;
+    }
+  ) => {
+    let poolIdx = 0;
+
+    for (let specIdx = 0; specIdx < builtSpecs.length; specIdx++) {
+      const spec = builtSpecs[specIdx];
+      if (spec.nodeType === 'complete') completeNodesAfter += 1;
+      else incompleteNodesAfter += 1;
+
+      const nodeTitle =
+        scopePlacement
+          ? specIdx === 0
+            ? scopePlacement.primaryTitle
+            : buildMultiSubjectNodeTitle(
+                tier,
+                scopePlacement.nextOverflowCheckpointStart + specIdx - 1,
+                baseUnitTitle
+              )
+          : buildMultiSubjectNodeTitle(tier, specIdx + 1, baseUnitTitle);
+      let destUnit = targetUnits.find(
+        (u) => u.assignedLearningCount + u.specialNodesCount < nodesPerUnit
+      );
+      if (!destUnit) {
+        destUnit = createOverflowUnit();
+        targetUnits.push(destUnit);
+      }
+      destUnit.assignedLearningCount += 1;
+      const desiredOrderInUnit =
+        scopePlacement && specIdx === 0
+          ? scopePlacement.primaryOrderIndex
+          : destUnit.assignedLearningCount;
+
+      let targetNodeId: string;
+      let targetNodeDisplayId: string;
+      let existingLessonsForNode: DbLessonRecord[] = [];
+      let isNewNode = false;
+
+      if (poolIdx < reusableNodesPool.length) {
+        const reused = reusableNodesPool[poolIdx++];
+        targetNodeId = reused.node.id;
+        targetNodeDisplayId = reused.node.display_id;
+        existingLessonsForNode = [...reused.existingLessons].sort(
+          (a, b) => (a.order_index || 0) - (b.order_index || 0)
+        );
+        const oldType = (reused.node.node_type || '').trim().toLowerCase();
+        if (oldType !== 'complete' && spec.nodeType === 'complete') {
+          promotedNodesCount += 1;
+        }
+        if (
+          reused.node.unit_id !== destUnit.id ||
+          reused.node.title !== nodeTitle ||
+          oldType !== spec.nodeType ||
+          reused.node.order_index !== desiredOrderInUnit
+        ) {
+          nodesToUpdate.push({
+            id: reused.node.id,
+            unitId: destUnit.id,
+            title: nodeTitle,
+            nodeType: spec.nodeType,
+            orderIndex: desiredOrderInUnit,
+          });
+        }
+      } else {
+        seqCounter += 1;
+        targetNodeId = `repair_node_${seqCounter}`;
+        targetNodeDisplayId = allocateUniqueChildDisplayId(
+          destUnit.displayId,
+          usedNodeDisplayIds,
+          desiredOrderInUnit
+        );
+        isNewNode = true;
+        nodesToCreate.push({
+          tempNodeId: targetNodeId,
+          unitId: destUnit.id,
+          isNewUnit: destUnit.id.startsWith('repair_unit_'),
+          title: nodeTitle,
+          displayId: targetNodeDisplayId,
+          nodeType: spec.nodeType,
+          iconName: spec.nodeType === 'complete' ? 'star' : 'clock',
+          animationPreset: 'heartbeat',
+          orderIndex: desiredOrderInUnit,
+          subject: 'marathi',
+          tier: destUnit.tier,
+        });
       }
 
-      const nextNodeOrder = targetUnit.nodes.length + 1;
-      const nodeTitle = buildNextSubjectNodeTitle(
-        subject,
-        Array.from({ length: poolIdx }, () => ({ title: SUBJECT_CATALOG[subject].marathiLabel })),
-        targetUnit.nodes
-      );
-      const nodeDisplayId = allocateUniqueChildDisplayId(
-        targetUnit.displayId,
-        usedNodeDisplayIds,
-        nextNodeOrder
-      );
-      seqCounter += 1;
-      const tempNodeId = `repair_node_${seqCounter}`;
-      targetUnit.nodes.push({ title: nodeTitle });
-      nodesToCreate.push({
-        tempNodeId,
-        unitId: targetUnit.id,
-        isNewUnit: targetUnit.id.startsWith('repair_unit_'),
-        title: nodeTitle,
-        displayId: nodeDisplayId,
-        nodeType: 'learning',
-        iconName: 'star',
-        animationPreset: 'heartbeat',
-        orderIndex: nextNodeOrder,
-        subject,
-        tier: targetUnit.tier,
-      });
-      poolIdx += 1;
+      // Match spec lessons to existing lessons by matching slot order_index first to minimize churn
+      const usedExistingLessonIds = new Set<string>();
+      const spareExistingLessons = () =>
+        existingLessonsForNode.filter((l) => !usedExistingLessonIds.has(l.id));
 
-      return {
-        id: tempNodeId,
-        unitId: targetUnit.id,
-        unitTitle: targetUnit.title,
-        title: nodeTitle,
-        displayId: nodeDisplayId,
-        existingLessons: [],
-        isNew: true,
-      };
-    };
+      for (const lSpec of spec.lessons) {
+        totalQuestionsRepacked += lSpec.questions.length;
+        if (lSpec.questions.length >= qPerLesson) full25LessonsAfter += 1;
+        else partialLessonsAfter += 1;
 
-    while (cursor < sortedQs.length) {
-      const targetNode = getNextNode();
-      const neededLessons = Math.min(
-        lessonsPerNode,
-        Math.ceil((sortedQs.length - cursor) / qPerLesson)
-      );
+        const desiredOrder = lSpec.slotDef.orderIndex;
+        const desiredTitle = lSpec.slotDef.title;
 
-      for (let lIdx = 0; lIdx < neededLessons; lIdx++) {
-        const chunk = sortedQs.slice(cursor, cursor + qPerLesson);
-        cursor += chunk.length;
-        if (chunk.length >= qPerLesson) full25LessonsAfter++;
-        else partialLessonsAfter++;
-
-        const desiredOrder = lIdx + 1;
-        const desiredTitle = buildStandardLessonTitle(desiredOrder);
+        // Try exact order_index match or first spare unused lesson on this node
+        const exactMatch = existingLessonsForNode.find(
+          (l) => !usedExistingLessonIds.has(l.id) && l.order_index === desiredOrder
+        );
+        const pickedExisting = exactMatch || spareExistingLessons()[0];
 
         let targetLessonId: string;
-        if (lIdx < targetNode.existingLessons.length) {
-          const existingLesson = targetNode.existingLessons[lIdx];
-          targetLessonId = existingLesson.id;
+        if (pickedExisting) {
+          usedExistingLessonIds.add(pickedExisting.id);
+          targetLessonId = pickedExisting.id;
           if (
-            existingLesson.order_index !== desiredOrder ||
-            existingLesson.title !== desiredTitle ||
-            existingLesson.node_id !== targetNode.id
+            pickedExisting.title !== desiredTitle ||
+            pickedExisting.order_index !== desiredOrder ||
+            pickedExisting.node_id !== targetNodeId
           ) {
             lessonsToUpdate.push({
-              id: existingLesson.id,
+              id: pickedExisting.id,
               title: desiredTitle,
               orderIndex: desiredOrder,
-              nodeId: targetNode.id,
+              nodeId: targetNodeId,
             });
           }
         } else {
           seqCounter += 1;
           targetLessonId = `repair_lesson_${seqCounter}`;
           const lessonDisplayId = allocateUniqueChildDisplayId(
-            targetNode.displayId,
+            targetNodeDisplayId,
             usedLessonDisplayIds,
             desiredOrder
           );
           lessonsToCreate.push({
             tempLessonId: targetLessonId,
-            nodeId: targetNode.id,
-            isNewNode: targetNode.isNew,
-            unitId: targetNode.unitId,
-            unitTitle: targetNode.unitTitle,
-            nodeTitle: targetNode.title,
+            nodeId: targetNodeId,
+            isNewNode,
+            unitId: destUnit.id,
+            unitTitle: destUnit.title,
+            nodeTitle,
             title: desiredTitle,
             displayId: lessonDisplayId,
             orderIndex: desiredOrder,
-            subject,
-            tier: eligibleUnits[0]?.tier || 'beginner',
+            subject: lSpec.slotDef.slotType,
+            tier: destUnit.tier,
           });
         }
 
-        for (const q of chunk) {
+        for (const q of lSpec.questions) {
           if (q.lesson_id !== targetLessonId) {
             questionMoves.push({
               questionId: q.id,
@@ -1350,28 +2167,22 @@ export function planDeterministicCurriculumRepair(
         }
       }
 
-      for (let extra = neededLessons; extra < targetNode.existingLessons.length; extra++) {
-        lessonIdsToDelete.push(targetNode.existingLessons[extra].id);
+      // Mark unused existing lessons on this reused node for cleanup AFTER questionMoves complete
+      for (const spare of spareExistingLessons()) {
+        lessonIdsToDelete.push(spare.id);
       }
     }
 
-    while (poolIdx < existingNodesPool.length) {
-      const leftoverNode = existingNodesPool[poolIdx++];
-      for (const l of leftoverNode.existingLessons) {
+    // Any completely unused leftover existing nodes in the pool get cleaned up cleanly after moves
+    while (poolIdx < reusableNodesPool.length) {
+      const leftover = reusableNodesPool[poolIdx++];
+      for (const l of leftover.existingLessons) {
         lessonIdsToDelete.push(l.id);
       }
-      nodeIdsToDelete.push(leftoverNode.node.id);
-      const ownerUnit = eligibleUnits.find((u) => u.id === leftoverNode.node.unit_id);
-      if (ownerUnit) {
-        const idx = ownerUnit.nodes.findIndex(
-          (n) => n.title.trim().toLowerCase() === leftoverNode.node.title.trim().toLowerCase()
-        );
-        if (idx !== -1) ownerUnit.nodes.splice(idx, 1);
-      }
+      nodeIdsToDelete.push(leftover.node.id);
     }
   };
 
-  // --- Scope: Single Node Repair ---
   if (options?.scopeNodeId) {
     const targetNode = snapshot.nodes.find((n) => n.id === options.scopeNodeId);
     if (targetNode) {
@@ -1380,38 +2191,62 @@ export function planDeterministicCurriculumRepair(
         .filter((l) => l.node_id === targetNode.id)
         .sort((a, b) => (a.order_index || 0) - (b.order_index || 0));
       const rawQs = nodeLessons.flatMap((l) => questionsByLesson.get(l.id) || []);
-      const subject = inferNodeSubject(targetNode, rawQs);
-      const sortedQs = sortQuestionsEasyToHard(
-        rawQs.map((q, idx) => ({
-          ...q,
-          difficultyLevel: normalizeDifficulty(q.content?.difficulty_level, 3),
-          questionNumber: idx + 1,
-        }))
-      );
+      const unitTier = parentUnit ? inferUnitTier(parentUnit, rawQs) : 'custom';
 
-      if (sortedQs.length === 0) {
-        for (const l of nodeLessons.slice(1)) {
-          lessonIdsToDelete.push(l.id);
-        }
+      if (rawQs.length === 0) {
+        for (const l of nodeLessons) lessonIdsToDelete.push(l.id);
+        nodesToUpdate.push({
+          id: targetNode.id,
+          unitId: targetNode.unit_id,
+          title: targetNode.title,
+          nodeType: 'incomplete',
+          orderIndex: targetNode.order_index || 1,
+        });
       } else {
-        const siblingNodes = parentUnit
-          ? snapshot.nodes.filter((n) => n.unit_id === parentUnit.id)
-          : [targetNode];
-        const unitTier = parentUnit ? resolveUnitTier(parentUnit.title) : ('custom' as CurriculumTier);
+        const specs = buildMultiSubjectNodeSequence(rawQs, true);
+        const siblingNodesInUnit = parentUnit
+          ? snapshot.nodes
+              .filter((n) => n.unit_id === parentUnit.id)
+              .sort((a, b) => (a.order_index || 0) - (b.order_index || 0))
+          : [];
+        const siblingSpecialCount = siblingNodesInUnit.filter((n) =>
+          isSpecialCurriculumNode(n.node_type)
+        ).length;
+        const siblingLearningNodes = siblingNodesInUnit.filter(
+          (n) => n.id !== targetNode.id && !isSpecialCurriculumNode(n.node_type)
+        );
+        const tierAllLearningNodesCount = snapshot.nodes.filter((n) => {
+          if (isSpecialCurriculumNode(n.node_type)) return false;
+          const nUnit = snapshot.units.find((u) => u.id === n.unit_id);
+          if (!nUnit) return false;
+          if (unitTier === 'custom') return nUnit.id === parentUnit?.id;
+          return inferUnitTier(nUnit, []) === unitTier;
+        }).length;
+
+        const targetIdxInUnit = siblingLearningNodes.filter(
+          (n) => (n.order_index || 0) < (targetNode.order_index || 0)
+        ).length + 1;
+        const preserveTitle =
+          targetNode.title.includes('संच') || targetNode.title.toLowerCase().includes('set')
+            ? targetNode.title
+            : buildMultiSubjectNodeTitle(unitTier, targetIdxInUnit, parentUnit?.title || 'सराव');
+
         const unitRef = {
           id: parentUnit?.id || targetNode.unit_id,
           title: parentUnit?.title || 'Unit',
           displayId: parentUnit?.display_id || '01',
           orderIndex: parentUnit?.order_index || 1,
           tier: unitTier,
-          nodes: siblingNodes.map((n) => ({ title: n.title })),
+          specialNodesCount: siblingSpecialCount,
+          assignedLearningCount: siblingLearningNodes.length,
         };
         const usedUnitTitles = new Set(snapshot.units.map((u) => u.title.toLowerCase()));
-        packStreamIntoNodes(
-          sortedQs,
+        applyBuiltNodesIntoUnits(
+          specs,
           [{ node: targetNode, existingLessons: nodeLessons }],
           [unitRef],
-          subject,
+          unitTier,
+          parentUnit?.title || 'सराव',
           () => {
             seqCounter += 1;
             const uOrder = Math.max(0, ...snapshot.units.map((u) => u.order_index || 0)) + seqCounter;
@@ -1427,7 +2262,7 @@ export function planDeterministicCurriculumRepair(
               tempUnitId: uId,
               title: uTitle,
               displayId: uDid,
-              themeColor: SUBJECT_CATALOG[subject].themeColor,
+              themeColor: parentUnit?.theme_color || '#4f46e5',
               orderIndex: uOrder,
               tier: unitTier,
             });
@@ -1437,14 +2272,81 @@ export function planDeterministicCurriculumRepair(
               displayId: uDid,
               orderIndex: uOrder,
               tier: unitTier,
-              nodes: [],
+              specialNodesCount: 0,
+              assignedLearningCount: 0,
             };
+          },
+          {
+            primaryTitle: preserveTitle,
+            primaryOrderIndex: targetNode.order_index || 1,
+            nextOverflowCheckpointStart: tierAllLearningNodesCount + 1,
           }
         );
+
+        // Keep Complete nodes ordered before Incomplete nodes (and overflow nodes before Specials) in parentUnit
+        if (parentUnit) {
+          const updatedTarget = nodesToUpdate.find((u) => u.id === targetNode.id);
+          const targetFinalType = updatedTarget?.nodeType || specs[0]?.nodeType || 'incomplete';
+          const createdInParent = nodesToCreate.filter(
+            (c) => !c.isNewUnit && c.unitId === parentUnit.id
+          );
+          const unitItems = [
+            ...siblingNodesInUnit
+              .filter((n) => n.unit_id === parentUnit.id)
+              .map((n) => {
+                const type =
+                  n.id === targetNode.id
+                    ? targetFinalType
+                    : (n.node_type || '').trim().toLowerCase();
+                return {
+                  id: n.id,
+                  unitId: n.unit_id,
+                  title: n.title,
+                  type,
+                  isSpec: isSpecialCurriculumNode(type),
+                  isNew: false,
+                  currentOrder: n.order_index,
+                };
+              }),
+            ...createdInParent.map((c) => ({
+              id: c.tempNodeId,
+              unitId: c.unitId,
+              title: c.title,
+              type: c.nodeType,
+              isSpec: isSpecialCurriculumNode(c.nodeType),
+              isNew: true,
+              currentOrder: c.orderIndex,
+            })),
+          ];
+          const compList = unitItems.filter((x) => !x.isSpec && x.type === 'complete');
+          const incList = unitItems.filter((x) => !x.isSpec && x.type !== 'complete');
+          const specList = unitItems.filter((x) => x.isSpec);
+          const finalOrder = [...compList, ...incList, ...specList];
+          finalOrder.forEach((entry, idx) => {
+            const desiredOrder = idx + 1;
+            if (entry.isNew) {
+              const createdPatch = nodesToCreate.find((c) => c.tempNodeId === entry.id);
+              if (createdPatch) createdPatch.orderIndex = desiredOrder;
+              return;
+            }
+            const existingPatch = nodesToUpdate.find((p) => p.id === entry.id);
+            if (existingPatch) {
+              existingPatch.orderIndex = desiredOrder;
+            } else if (entry.currentOrder !== desiredOrder) {
+              nodesToUpdate.push({
+                id: entry.id,
+                unitId: entry.unitId,
+                title: entry.title,
+                nodeType: entry.type || 'incomplete',
+                orderIndex: desiredOrder,
+              });
+            }
+          });
+        }
       }
     }
   } else {
-    // --- Full Curriculum Audit & Auto-Pack (grouped cleanly by tier zone + subject) ---
+    // --- Full Curriculum Audit & Multi-Subject Repack (per Tier Zone) ---
     const simUnits = [...snapshot.units]
       .sort((a, b) => (a.order_index || 0) - (b.order_index || 0))
       .map((u) => {
@@ -1465,14 +2367,11 @@ export function planDeterministicCurriculumRepair(
           orderIndex: u.order_index || 1,
           originalOrderIndex: u.order_index || 1,
           tier: inferUnitTier(u, unitQs),
-          nodes: unitNodes.map((n) => ({ title: n.title })),
           isNew: false,
         };
       });
 
     const usedUnitTitles = new Set(simUnits.map((u) => u.title.toLowerCase()));
-
-    // Group units by tier zone ('beginner', 'standard', 'mastery') or individual custom unit ID
     const tierBuckets = new Map<string, typeof simUnits>();
     for (const u of simUnits) {
       const tierKey = u.tier === 'custom' ? `custom:${u.id}` : u.tier;
@@ -1483,130 +2382,135 @@ export function planDeterministicCurriculumRepair(
 
     for (const [, groupUnits] of tierBuckets.entries()) {
       const tier = groupUnits[0].tier;
-      const bySubject = new Map<
-        SubjectKey,
-        {
-          node: DbNodeRecord;
-          existingLessons: DbLessonRecord[];
-          questions: DbQuestionRecord[];
-        }[]
-      >();
+      const baseTitle = tier === 'custom' ? groupUnits[0].title : getTierBaseUnitTitle(tier);
 
-      for (const u of groupUnits) {
+      const reusablePool: { node: DbNodeRecord; existingLessons: DbLessonRecord[] }[] = [];
+      const tierAllQuestions: DbQuestionRecord[] = [];
+      const targetUnits = groupUnits.map((u) => {
         const unitNodes = snapshot.nodes
           .filter((n) => n.unit_id === u.id)
           .sort((a, b) => (a.order_index || 0) - (b.order_index || 0));
+        let specialCount = 0;
 
         for (const n of unitNodes) {
+          if (isSpecialCurriculumNode(n.node_type)) {
+            specialCount += 1;
+            continue;
+          }
           const nLessons = snapshot.lessons
             .filter((l) => l.node_id === n.id)
             .sort((a, b) => (a.order_index || 0) - (b.order_index || 0));
           const nQs = nLessons.flatMap((l) => questionsByLesson.get(l.id) || []);
-          const subj = inferNodeSubject(n, nQs);
-          const list = bySubject.get(subj) || [];
-          list.push({ node: n, existingLessons: nLessons, questions: nQs });
-          bySubject.set(subj, list);
-        }
-      }
-
-      for (const subj of SUBJECT_ORDER) {
-        const subjEntries = bySubject.get(subj);
-        if (!subjEntries || subjEntries.length === 0) continue;
-
-        const allSubjQs = subjEntries.flatMap((e) => e.questions);
-        if (allSubjQs.length === 0) {
-          for (const e of subjEntries) {
-            for (const l of e.existingLessons.slice(1)) {
-              lessonIdsToDelete.push(l.id);
-            }
-          }
-          continue;
+          tierAllQuestions.push(...nQs);
+          reusablePool.push({ node: n, existingLessons: nLessons });
         }
 
-        const sortedQs = sortQuestionsEasyToHard(
-          allSubjQs.map((q, idx) => ({
-            ...q,
-            difficultyLevel: normalizeDifficulty(q.content?.difficulty_level, 3),
-            questionNumber: idx + 1,
-          }))
-        );
-
-        const eligibleUnits = groupUnits.map((u) => ({
+        return {
           id: u.id,
           title: u.title,
           displayId: u.displayId,
           orderIndex: u.orderIndex,
           tier: u.tier,
-          nodes: u.nodes,
-        }));
+          specialNodesCount: specialCount,
+          assignedLearningCount: 0,
+        };
+      });
 
-        packStreamIntoNodes(
-          sortedQs,
-          subjEntries.map((e) => ({ node: e.node, existingLessons: e.existingLessons })),
-          eligibleUnits,
-          subj,
-          () => {
-            const baseUnit = groupUnits[0];
-            const lastGroupIdx = simUnits.findIndex(
-              (u) => u.id === groupUnits[groupUnits.length - 1].id
-            );
-            const insertIdx = lastGroupIdx >= 0 ? lastGroupIdx + 1 : simUnits.length;
-            const prevOrder = insertIdx > 0 ? simUnits[insertIdx - 1].orderIndex : 0;
-            const newOrder = prevOrder + 1;
-            for (let i = insertIdx; i < simUnits.length; i++) {
-              simUnits[i].orderIndex = simUnits[i].orderIndex + 1;
-            }
+      const builtSpecs = buildMultiSubjectNodeSequence(tierAllQuestions, false);
 
-            const baseTitle =
-              tier === 'custom' ? baseUnit.title : getTierBaseUnitTitle(tier);
-            let part = groupUnits.length + 1;
-            let candidateTitle = `${baseTitle} • भाग ${part}`;
-            while (usedUnitTitles.has(candidateTitle.toLowerCase())) {
-              part += 1;
-              candidateTitle = `${baseTitle} • भाग ${part}`;
-            }
-            usedUnitTitles.add(candidateTitle.toLowerCase());
-
-            seqCounter += 1;
-            const uDid = allocateUniqueUnitDisplayId(usedUnitDisplayIds, newOrder);
-            const uId = `repair_unit_${seqCounter}`;
-            const createdSimUnit = {
-              raw: baseUnit.raw,
-              id: uId,
-              title: candidateTitle,
-              displayId: uDid,
-              themeColor: baseUnit.themeColor || SUBJECT_CATALOG[subj].themeColor,
-              orderIndex: newOrder,
-              originalOrderIndex: newOrder,
-              tier,
-              nodes: [] as { title: string }[],
-              isNew: true,
-            };
-            simUnits.splice(insertIdx, 0, createdSimUnit);
-            groupUnits.push(createdSimUnit);
-            unitsToCreate.push({
-              tempUnitId: uId,
-              title: candidateTitle,
-              displayId: uDid,
-              themeColor: createdSimUnit.themeColor,
-              orderIndex: newOrder,
-              tier,
-            });
-            return {
-              id: uId,
-              title: candidateTitle,
-              displayId: uDid,
-              orderIndex: newOrder,
-              tier,
-              nodes: createdSimUnit.nodes,
-            };
+      applyBuiltNodesIntoUnits(
+        builtSpecs,
+        reusablePool,
+        targetUnits,
+        tier,
+        baseTitle,
+        () => {
+          const lastUnit = groupUnits[groupUnits.length - 1];
+          const lastIdx = simUnits.findIndex((u) => u.id === lastUnit.id);
+          const insertIdx = lastIdx >= 0 ? lastIdx + 1 : simUnits.length;
+          const prevOrder = insertIdx > 0 ? simUnits[insertIdx - 1].orderIndex : 0;
+          const newOrder = prevOrder + 1;
+          for (let i = insertIdx; i < simUnits.length; i++) {
+            simUnits[i].orderIndex += 1;
           }
-        );
+
+          let part = groupUnits.length + 1;
+          let candidateTitle = `${baseTitle} • भाग ${part}`;
+          while (usedUnitTitles.has(candidateTitle.toLowerCase())) {
+            part += 1;
+            candidateTitle = `${baseTitle} • भाग ${part}`;
+          }
+          usedUnitTitles.add(candidateTitle.toLowerCase());
+
+          seqCounter += 1;
+          const uDid = allocateUniqueUnitDisplayId(usedUnitDisplayIds, newOrder);
+          const uId = `repair_unit_${seqCounter}`;
+          const createdUnit = {
+            raw: lastUnit.raw,
+            id: uId,
+            title: candidateTitle,
+            displayId: uDid,
+            themeColor: lastUnit.themeColor || '#4f46e5',
+            orderIndex: newOrder,
+            originalOrderIndex: newOrder,
+            tier,
+            isNew: true,
+          };
+          simUnits.splice(insertIdx, 0, createdUnit);
+          groupUnits.push(createdUnit);
+          unitsToCreate.push({
+            tempUnitId: uId,
+            title: candidateTitle,
+            displayId: uDid,
+            themeColor: createdUnit.themeColor,
+            orderIndex: newOrder,
+            tier,
+          });
+          return {
+            id: uId,
+            title: candidateTitle,
+            displayId: uDid,
+            orderIndex: newOrder,
+            tier,
+            specialNodesCount: 0,
+            assignedLearningCount: 0,
+          };
+        }
+      );
+
+      // Keep trailing special milestone nodes positioned right after learning nodes inside each unit,
+      // and reclaim empty overflow Units (`• भाग N` / `(Part N)`) left with 0 nodes after packing
+      for (const u of targetUnits) {
+        if (u.id.startsWith('repair_unit_')) continue;
+        const unitSpecials = snapshot.nodes
+          .filter((n) => n.unit_id === u.id && isSpecialCurriculumNode(n.node_type))
+          .sort((a, b) => (a.order_index || 0) - (b.order_index || 0));
+        if (
+          u.assignedLearningCount === 0 &&
+          unitSpecials.length === 0 &&
+          (u.title.includes('• भाग') || u.title.includes('(Part '))
+        ) {
+          unitIdsToDelete.push(u.id);
+          continue;
+        }
+        unitSpecials.forEach((sp, idx) => {
+          const desiredOrder = u.assignedLearningCount + idx + 1;
+          if (sp.order_index !== desiredOrder) {
+            nodesToUpdate.push({
+              id: sp.id,
+              unitId: sp.unit_id,
+              title: sp.title,
+              nodeType: sp.node_type || 'milestone',
+              orderIndex: desiredOrder,
+            });
+          }
+        });
       }
     }
 
+    const deletedUnitIdSet = new Set(unitIdsToDelete);
     for (const u of simUnits) {
-      if (!u.isNew && u.orderIndex !== u.originalOrderIndex) {
+      if (!u.isNew && !deletedUnitIdSet.has(u.id) && u.orderIndex !== u.originalOrderIndex) {
         unitsToShift.push({ id: u.id, newOrderIndex: u.orderIndex });
       }
     }
@@ -1615,7 +2519,9 @@ export function planDeterministicCurriculumRepair(
   return {
     unitsToShift,
     unitsToCreate,
+    unitIdsToDelete,
     nodesToCreate,
+    nodesToUpdate,
     lessonsToCreate,
     lessonsToUpdate,
     lessonIdsToDelete,
@@ -1625,13 +2531,18 @@ export function planDeterministicCurriculumRepair(
       totalQuestionsRepacked,
       movedQuestionsCount: questionMoves.length,
       createdUnits: unitsToCreate.length,
+      deletedEmptyUnits: unitIdsToDelete.length,
       createdNodes: nodesToCreate.length,
+      updatedNodes: nodesToUpdate.length,
       createdLessons: lessonsToCreate.length,
       updatedLessons: lessonsToUpdate.length,
       deletedEmptyLessons: lessonIdsToDelete.length,
       deletedEmptyNodes: nodeIdsToDelete.length,
       full25LessonsAfter,
       partialLessonsAfter,
+      completeNodesAfter,
+      incompleteNodesAfter,
+      promotedNodesCount,
     },
   };
 }

@@ -55,7 +55,7 @@ import {
   StepStatus,
 } from '@/lib/pdfClientChunker';
 import { fetchExistingQuestionDisplayIds } from '@/lib/supabaseDisplayIds';
-import { saveWeeklyTest, WeeklyTestQuestion } from '@/lib/weeklyTestService';
+import { buildIstTimestamp, saveWeeklyTest, WeeklyTestQuestion } from '@/lib/weeklyTestService';
 
 interface ExtractedQuestion {
   id: string;
@@ -761,7 +761,7 @@ export default function PdfExtractorPage() {
       unitTitle: q.unitTitle,
       unitColor: q.unitColor,
       nodeTitle: q.nodeTitle,
-      nodeType: 'learning',
+      nodeType: q.nodeType || 'learning',
       lessonTitle: q.lessonTitle,
       subject: q.subject,
       topic: q.topic,
@@ -794,8 +794,8 @@ export default function PdfExtractorPage() {
 
     toast(
       'success',
-      'Ready for Curriculum Auto-Fit',
-      `Staged ${stagedRows.length} sorted questions across ${uniqueSubjects} Subject(s). Open review to auto-fill incomplete lessons first.`
+      'Ready for Multi-Subject Auto-Fit',
+      `Staged ${stagedRows.length} sorted questions across ${uniqueSubjects} Subject(s). Open review to auto-fill & promote incomplete nodes first.`
     );
     router.push('/dashboard/curriculum');
   };
@@ -819,7 +819,7 @@ export default function PdfExtractorPage() {
       'Unit Title': q.unitTitle,
       'Theme Color': q.unitColor,
       'Node Title': q.nodeTitle,
-      'Node Type': 'learning',
+      'Node Type': q.nodeType,
       'Lesson Title': q.lessonTitle,
       'Question Text': q.questionText,
       'Option A': q.optionA,
@@ -861,6 +861,7 @@ export default function PdfExtractorPage() {
 
     const weeklyQuestions: WeeklyTestQuestion[] = questionsToUse.map((q, idx) => ({
       id: q.id || `q_${idx}`,
+      displayId: q.displayId,
       questionNumber: idx + 1,
       questionText: q.questionText,
       optionA: q.optionA,
@@ -871,11 +872,14 @@ export default function PdfExtractorPage() {
       correctAnswer: q.correctAnswer || q.optionA,
       explanation: q.explanation || '',
       subjectTag: q.subject,
+      difficultyLevel: q.difficultyLevel,
+      pyqYear: q.pyqYear,
+      districtTag: q.districtTag,
     }));
 
     setIsPublishingWeeklyTest(true);
     try {
-      const scheduledDateTime = `${scheduledDate}T${scheduledTime}:00Z`;
+      const scheduledDateTime = buildIstTimestamp(scheduledDate, scheduledTime);
       const result = await saveWeeklyTest({
         title: testTitle.trim() || 'महाराष्ट्र पोलीस भरती साप्ताहिक महासराव चाचणी',
         exam_type: examType,
@@ -902,6 +906,29 @@ export default function PdfExtractorPage() {
     } finally {
       setIsPublishingWeeklyTest(false);
     }
+  };
+
+  const handleSendToWeeklyTestBuilder = () => {
+    if (extractedQuestions.length === 0) return;
+    const mapped: WeeklyTestQuestion[] = extractedQuestions.slice(0, 200).map((q, idx) => ({
+      id: q.id || `q_${idx}`,
+      displayId: q.displayId,
+      questionNumber: idx + 1,
+      questionText: q.questionText,
+      optionA: q.optionA,
+      optionB: q.optionB,
+      optionC: q.optionC,
+      optionD: q.optionD,
+      correctOption: q.correctOption,
+      correctAnswer: q.correctAnswer || q.optionA,
+      explanation: q.explanation || '',
+      subjectTag: q.subject,
+      difficultyLevel: q.difficultyLevel,
+      pyqYear: q.pyqYear,
+      districtTag: q.districtTag,
+    }));
+    sessionStorage.setItem('prashnix_pending_weekly_test_questions', JSON.stringify(mapped));
+    router.push('/dashboard/weekly-tests');
   };
 
   const fullLessonsCount = Math.floor(extractedQuestions.length / 25);
@@ -1532,7 +1559,7 @@ export default function PdfExtractorPage() {
                 <div>
                   <h3 className="font-medium text-slate-900 text-sm">Destination routing</h3>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    4 Subjects (Marathi, GK, Maths, Reasoning) inside each Unit, ordered Easy → Hard inside 25-Q lessons.
+                    Each Node packs 5 Lessons (L1 Marathi, L2 GK, L3 Maths, L4 Reasoning, L5 Mixed Boss). Complete nodes unlock in full; Incomplete nodes auto-promote when filled.
                   </p>
                 </div>
 
@@ -1693,18 +1720,29 @@ export default function PdfExtractorPage() {
                     </div>
                   </div>
 
-                  <div className="flex items-center justify-between pt-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                     <div className="text-xs text-slate-500">
-                      Starts {scheduledTime} • {durationMinutes} mins • 100 marks
+                      Starts {scheduledTime} IST • {durationMinutes} mins • 100 marks
                     </div>
-                    <button
-                      type="button"
-                      onClick={handlePublishWeeklyTestToSupabase}
-                      disabled={isPublishingWeeklyTest || extractedQuestions.length < 100}
-                      className="px-4 py-2 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white rounded-lg text-xs font-medium inline-flex items-center gap-2"
-                    >
-                      {isPublishingWeeklyTest ? 'Publishing...' : 'Publish Weekly Test (100 Qs)'}
-                    </button>
+                    <div className="flex items-center gap-2">
+                      {extractedQuestions.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleSendToWeeklyTestBuilder}
+                          className="px-3.5 py-2 bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 rounded-lg text-xs font-medium inline-flex items-center gap-1.5"
+                        >
+                          Open in Test Builder ({extractedQuestions.length} Qs)
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={handlePublishWeeklyTestToSupabase}
+                        disabled={isPublishingWeeklyTest || extractedQuestions.length < 100}
+                        className="px-4 py-2 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white rounded-lg text-xs font-medium inline-flex items-center gap-2"
+                      >
+                        {isPublishingWeeklyTest ? 'Publishing...' : 'Publish Weekly Test (100 Qs)'}
+                      </button>
+                    </div>
                   </div>
                 </div>
               )}

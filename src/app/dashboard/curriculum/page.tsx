@@ -42,6 +42,7 @@ import { fetchExistingQuestionDisplayIds } from '@/lib/supabaseDisplayIds';
 import {
   DIFFICULTY_RUBRIC,
   DifficultyLevel,
+  LESSON_TIER_TITLES,
   normalizeDifficulty,
   normalizeSubject,
   RoutingStrategy,
@@ -52,6 +53,8 @@ import {
 } from '@/lib/curriculumAi';
 import {
   auditCurriculumHealth,
+  classifyNodeCompletion,
+  isSpecialCurriculumNode,
   planDeterministicCurriculumRepair,
   planIncrementalCurriculumFit,
   RepairCurriculumPlan,
@@ -65,11 +68,7 @@ import {
 } from '@/lib/curriculumDbExecutor';
 
 export const DEFAULT_LESSON_TITLES = [
-  'पायाभूत संकल्पना व सराव',
-  'संकल्पना दृढीकरण',
-  'मध्यम काठिण्य पातळी सराव',
-  'प्रगत प्रश्न व PYQ सराव',
-  'वेग व अचूकता महासराव',
+  ...LESSON_TIER_TITLES,
   'नोड अंतिम उजळणी व परीक्षा',
   'विशेष सराव चाचणी',
   'अंतिम कौशल्य सराव',
@@ -196,6 +195,7 @@ export default function CurriculumBuilderPage() {
 
   // Search & Navigation
   const [treeSearch, setTreeSearch] = useState('');
+  const [nodeStatusFilter, setNodeStatusFilter] = useState<'all' | 'complete' | 'incomplete'>('all');
   const [expandedUnits, setExpandedUnits] = useState<Set<string>>(new Set());
   const [expandedNodes, setExpandedNodes] = useState<Set<string>>(new Set());
 
@@ -321,6 +321,82 @@ export default function CurriculumBuilderPage() {
       setLoading(false);
     }
   }, []);
+
+  /**
+   * Re-evaluates affected Nodes after manual question edits, additions, deletions,
+   * or lesson moves: automatically promotes Incomplete Nodes -> Complete (5x25 all 4 subjects + Boss)
+   * or demotes if questions drop below 25, and keeps Complete Nodes ordered before Incomplete Nodes.
+   */
+  const syncAffectedNodeStatuses = useCallback(
+    async (candidateNodeIds: string[]) => {
+      const cleanIds = Array.from(new Set(candidateNodeIds.filter(Boolean)));
+      if (cleanIds.length === 0) return;
+
+      const fresh = await fetchFullCurriculumSnapshot();
+      const qByLesson = new Map<string, typeof fresh.questions>();
+      for (const q of fresh.questions) {
+        if (!q.lesson_id) continue;
+        const list = qByLesson.get(q.lesson_id) || [];
+        list.push(q);
+        qByLesson.set(q.lesson_id, list);
+      }
+
+      const unitIdsToSync = new Set<string>();
+      for (const nId of cleanIds) {
+        const node = fresh.nodes.find((n) => n.id === nId);
+        if (node) unitIdsToSync.add(node.unit_id);
+      }
+
+      const promotedTitles: string[] = [];
+      for (const unitId of unitIdsToSync) {
+        const unitNodes = fresh.nodes
+          .filter((n) => n.unit_id === unitId)
+          .sort((a, b) => (a.order_index || 0) - (b.order_index || 0));
+
+        const evals = unitNodes.map((n) => {
+          const nLessons = fresh.lessons.filter((l) => l.node_id === n.id);
+          const summary = classifyNodeCompletion(n, nLessons, qByLesson, STRICT_QUESTIONS_PER_LESSON);
+          return { node: n, summary };
+        });
+
+        for (const item of evals) {
+          const oldType = (item.node.node_type || '').trim().toLowerCase();
+          if (oldType !== 'complete' && item.summary.status === 'complete' && cleanIds.includes(item.node.id)) {
+            promotedTitles.push(item.node.title);
+          }
+        }
+
+        const completeNodes = evals.filter((e) => !isSpecialCurriculumNode(e.node.node_type) && e.summary.status === 'complete');
+        const incompleteNodes = evals.filter((e) => !isSpecialCurriculumNode(e.node.node_type) && e.summary.status !== 'complete');
+        const specialNodes = evals.filter((e) => isSpecialCurriculumNode(e.node.node_type));
+        const ordered = [...completeNodes, ...incompleteNodes, ...specialNodes];
+
+        for (let i = 0; i < ordered.length; i++) {
+          const { node, summary } = ordered[i];
+          const targetOrder = i + 1;
+          const targetType = summary.status === 'special' ? (node.node_type || 'milestone') : summary.targetDbNodeType;
+          if (node.order_index !== targetOrder || (node.node_type || '').trim() !== targetType) {
+            const payload: Record<string, unknown> = {
+              node_type: targetType,
+              order_index: targetOrder,
+            };
+            if (targetType === 'complete') payload.icon_name = 'star';
+            else if (targetType === 'incomplete') payload.icon_name = 'clock';
+            await supabase.from('nodes').update(payload).eq('id', node.id);
+          }
+        }
+      }
+
+      if (promotedTitles.length > 0) {
+        toast(
+          'success',
+          'Promoted to Complete Node!',
+          `${promotedTitles.join(', ')} reached all 5 lessons × 25 questions and moved to Complete Nodes.`
+        );
+      }
+    },
+    [toast]
+  );
 
   useEffect(() => {
     const init = async () => {
@@ -493,10 +569,17 @@ export default function CurriculumBuilderPage() {
       isDestructive: true,
       onConfirm: async () => {
         try {
+          const targetQuestion =
+            lessonQuestions.find((q) => q.id === id) || allQuestions.find((q) => q.id === id);
+          const parentLesson = lessons.find((l) => l.id === targetQuestion?.lesson_id);
           const { error } = await supabase.from('questions').delete().eq('id', id);
           if (error) throw error;
           setLessonQuestions((prev) => prev.filter((q) => q.id !== id));
           setAllQuestions((prev) => prev.filter((q) => q.id !== id));
+          if (parentLesson?.node_id) {
+            await syncAffectedNodeStatuses([parentLesson.node_id]);
+            await fetchData();
+          }
           toast('success', 'Question Deleted', 'The question was removed from this lesson.');
         } catch (err: unknown) {
           toast('error', 'Delete Failed', formatErrorMessage(err, 'Unknown error'));
@@ -516,7 +599,7 @@ export default function CurriculumBuilderPage() {
     setAddForm({
       title: '',
       theme_color: '#4f46e5',
-      node_type: 'learning',
+      node_type: 'incomplete',
       animation_preset: 'heartbeat',
       info_note: '',
     });
@@ -791,13 +874,13 @@ export default function CurriculumBuilderPage() {
     }
   };
 
-  // Deterministic Easy -> Hard 25 Qs/Lesson packing for a single Node (never creates 0-Q dummy lessons)
+  // Deterministic Multi-Subject 5x25 Easy -> Hard packing for a single Node (never creates 0-Q dummy lessons)
   const handleRebalanceNode = async (nodeId: string) => {
     const targetNode = nodes.find((n) => n.id === nodeId);
     confirm({
-      title: `Pack "${targetNode?.title || 'Node'}" (Easy → Hard, 25 Qs/Lesson)?`,
-      message: `Deterministically sorts all existing questions in this node from L1 (Easy) to L5 (Boss), packs strict 25-question lessons sequentially (max 5 lessons/node), removes empty 0-Q lessons, and cascades overflow to a new node if needed.`,
-      confirmText: 'Pack 25 Qs/Lesson Now',
+      title: `Auto-Pack "${targetNode?.title || 'Node'}" (5×25 Multi-Subject)?`,
+      message: `Deterministically sorts all existing questions Easy → Hard into the 5-Lesson Multi-Subject layout (L1 Marathi, L2 GK, L3 Maths, L4 Reasoning, L5 Mixed Boss — 25 Qs each), auto-promotes to Complete if all 5 slots fill, removes empty 0-Q lessons, and cascades surplus to a new Incomplete node if needed.`,
+      confirmText: 'Auto-Pack Multi-Subject',
       onConfirm: async () => {
         setActionLoading(true);
         try {
@@ -810,12 +893,14 @@ export default function CurriculumBuilderPage() {
           await fetchData();
           toast(
             'success',
-            'Node Packed Deterministically!',
-            `Packed ${repairPlan.summary.totalQuestionsRepacked} questions into ${repairPlan.summary.full25LessonsAfter} full 25-Q lesson(s)${
-              repairPlan.summary.partialLessonsAfter > 0
-                ? ` + ${repairPlan.summary.partialLessonsAfter} open tail slot(s)`
+            repairPlan.summary.promotedNodesCount > 0
+              ? 'Node Packed & Promoted to Complete!'
+              : 'Node Packed Deterministically!',
+            `Packed ${repairPlan.summary.totalQuestionsRepacked} Qs into ${repairPlan.summary.completeNodesAfter} Complete + ${repairPlan.summary.incompleteNodesAfter} Incomplete node(s) (${repairPlan.summary.full25LessonsAfter} full 25-Q slots)${
+              repairPlan.summary.deletedEmptyLessons > 0
+                ? `, cleaned ${repairPlan.summary.deletedEmptyLessons} empty lesson(s)`
                 : ''
-            } and cleaned ${repairPlan.summary.deletedEmptyLessons} empty lesson(s).`
+            }.`
           );
         } catch (err: unknown) {
           toast('error', 'Pack Failed', formatErrorMessage(err, 'Unknown error'));
@@ -853,12 +938,8 @@ export default function CurriculumBuilderPage() {
       await fetchData();
       toast(
         'success',
-        'Curriculum Audited & Packed!',
-        `Repacked ${repairPreviewPlan.summary.totalQuestionsRepacked} questions into ${repairPreviewPlan.summary.full25LessonsAfter} full 25-Q lessons${
-          repairPreviewPlan.summary.partialLessonsAfter > 0
-            ? ` and ${repairPreviewPlan.summary.partialLessonsAfter} open tail slot(s)`
-            : ''
-        }.`
+        'Curriculum Audited & Repacked!',
+        `Built ${repairPreviewPlan.summary.completeNodesAfter} Complete + ${repairPreviewPlan.summary.incompleteNodesAfter} Incomplete nodes (${repairPreviewPlan.summary.movedQuestionsCount} Q moves, ${repairPreviewPlan.summary.updatedNodes} node updates, ${repairPreviewPlan.summary.deletedEmptyLessons} empty lessons removed).`
       );
     } catch (err: unknown) {
       toast('error', 'Repair Failed', formatErrorMessage(err, 'Unknown error'));
@@ -1061,6 +1142,7 @@ Do you want to proceed?`,
         nextOrder++;
       }
 
+      await syncAffectedNodeStatuses([targetNodeId, ...lessonIds.map((id) => lessons.find((l) => l.id === id)?.node_id || '')]);
       setMoveModal(null);
       setSelectedLessonIds(new Set());
       await fetchData();
@@ -1246,12 +1328,18 @@ Do you want to proceed?`,
           nextOrder += 1;
           nodeDisplayId = `${parentUnit.display_id}.${nextOrder}`;
         }
+        const targetNodeType = addForm.node_type || 'incomplete';
         const { error } = await supabase.from('nodes').insert({
           unit_id: selectedParentId,
           display_id: nodeDisplayId,
           title: addForm.title.trim(),
-          node_type: addForm.node_type || 'learning',
-          icon_name: addForm.node_type === 'milestone' ? 'trophy' : 'star',
+          node_type: targetNodeType,
+          icon_name:
+            targetNodeType === 'milestone'
+              ? 'trophy'
+              : targetNodeType === 'complete'
+              ? 'star'
+              : 'clock',
           animation_preset: addForm.animation_preset || 'heartbeat',
           info_note: addForm.info_note || '',
           order_index: nextOrder,
@@ -1342,6 +1430,12 @@ Do you want to proceed?`,
           );
           setLessonQuestions(sorted);
         }
+        const editedLesson = lessons.find((l) => l.id === selectedParentId);
+        if (editedLesson?.node_id) {
+          await syncAffectedNodeStatuses([editedLesson.node_id]);
+        }
+      } else if (activeModal === 'lesson' && selectedParentId) {
+        await syncAffectedNodeStatuses([selectedParentId]);
       }
 
       await fetchData();
@@ -1761,9 +1855,10 @@ Do you want to proceed?`,
         customAlert(
           'Auto-Fit Complete!',
           <div className="space-y-3 text-sm text-slate-300">
-            <p>Questions were sorted Easy → Hard per Subject and deterministically slotted against your live 8×5×25 curriculum:</p>
+            <p>Questions were sorted Easy → Hard per Subject and slotted into 5-lesson Multi-Subject Nodes (Incomplete nodes filled &amp; promoted first):</p>
             <div className="grid grid-cols-2 gap-2 p-3 bg-slate-900/60 rounded-xl border border-slate-700/50 text-xs">
               <div><span className="text-slate-400">Questions Placed:</span> <span className="font-bold text-emerald-400">{execRes.insertedCount}</span></div>
+              <div><span className="text-slate-400">Promoted to Complete:</span> <span className="font-bold text-emerald-300">{execRes.promotedNodesCount} Node(s)</span></div>
               <div><span className="text-slate-400">Existing Lessons Topped Up:</span> <span className="font-bold text-white">{fitPlan.stats.toppedUpLessonsCount}</span></div>
               <div><span className="text-slate-400">New Lessons Created:</span> <span className="font-bold text-white">{fitPlan.stats.createdLessonsCount}</span></div>
               <div><span className="text-slate-400">New Nodes / Units:</span> <span className="font-bold text-white">{fitPlan.stats.createdNodesCount} Nodes • {fitPlan.stats.createdUnitsCount} Units</span></div>
@@ -2114,22 +2209,45 @@ Do you want to proceed?`,
     }
   };
 
+  const healthAudit = useMemo(
+    () =>
+      auditCurriculumHealth({
+        units,
+        nodes,
+        lessons,
+        questions: allQuestions,
+      }),
+    [units, nodes, lessons, allQuestions]
+  );
+
   // --- TREE FILTERING ---
   const filteredUnits = useMemo(() => {
-    if (!treeSearch.trim()) return units;
-    const query = treeSearch.toLowerCase();
+    const query = treeSearch.trim().toLowerCase();
 
     return units.filter((unit) => {
-      const matchUnit = unit.title.toLowerCase().includes(query);
       const unitNodes = nodes.filter((n) => n.unit_id === unit.id);
-      const matchNodes = unitNodes.some((n) => n.title.toLowerCase().includes(query));
+      const statusMatchingNodes =
+        nodeStatusFilter === 'all'
+          ? unitNodes
+          : unitNodes.filter((n) => {
+              const summary = healthAudit.nodeAudits[n.id];
+              return summary ? summary.status === nodeStatusFilter : true;
+            });
+
+      if (nodeStatusFilter !== 'all' && statusMatchingNodes.length === 0) {
+        return false;
+      }
+      if (!query) return true;
+
+      const matchUnit = unit.title.toLowerCase().includes(query);
+      const matchNodes = statusMatchingNodes.some((n) => n.title.toLowerCase().includes(query));
       const matchLessons = lessons.some((l) => {
-        const parentNode = nodes.find((n) => n.id === l.node_id);
+        const parentNode = statusMatchingNodes.find((n) => n.id === l.node_id);
         return parentNode?.unit_id === unit.id && l.title.toLowerCase().includes(query);
       });
       return matchUnit || matchNodes || matchLessons;
     });
-  }, [units, nodes, lessons, treeSearch]);
+  }, [units, nodes, lessons, treeSearch, nodeStatusFilter, healthAudit]);
 
   // Fast counts & live DB health audit
   const curriculumCounts = useMemo(() => {
@@ -2148,17 +2266,6 @@ Do you want to proceed?`,
     }
     return { byLesson, byNode, byUnit };
   }, [allQuestions, lessons, nodes]);
-
-  const healthAudit = useMemo(
-    () =>
-      auditCurriculumHealth({
-        units,
-        nodes,
-        lessons,
-        questions: allQuestions,
-      }),
-    [units, nodes, lessons, allQuestions]
-  );
 
   // Live Auto-Fit plan preview when Auto-Fit mode is selected
   const incrementalFitPlan = useMemo(() => {
@@ -2398,7 +2505,7 @@ Do you want to proceed?`,
                 ? 'bg-white border-slate-200 hover:bg-slate-50 text-slate-700'
                 : 'bg-amber-50 border-amber-300 hover:bg-amber-100 text-amber-900'
             }`}
-            title="Audit all Units/Nodes/Lessons against 8x5x25 criteria and pack Easy -> Hard"
+            title="Audit & Auto-Pack all Units, Nodes, and Lessons into 5×25 Multi-Subject Nodes (Complete first, Incomplete trailing, Easy → Hard)"
           >
             <RefreshCw size={13} className={healthAudit.isHealthy ? 'text-slate-500' : 'text-amber-600'} />
             Audit &amp; Auto-Pack
@@ -2415,7 +2522,7 @@ Do you want to proceed?`,
         </div>
       </div>
 
-      {/* --- CURRICULUM CRITERIA HEALTH BAR (8 Nodes/Unit • 5 Lessons/Node • 25 Qs/Lesson) --- */}
+      {/* --- CURRICULUM CRITERIA HEALTH BAR (5-Lesson Multi-Subject Nodes: Complete vs Incomplete) --- */}
       {units.length > 0 && (
         <div
           className={`mb-3 mx-1 px-4 py-2.5 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs shrink-0 ${
@@ -2424,7 +2531,7 @@ Do you want to proceed?`,
               : 'bg-amber-50/70 border-amber-200 text-amber-950'
           }`}
         >
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
             <span className="font-semibold flex items-center gap-1.5">
               {healthAudit.isHealthy ? (
                 <CheckCircle2 size={14} className="text-emerald-600" />
@@ -2432,15 +2539,43 @@ Do you want to proceed?`,
                 <AlertTriangle size={14} className="text-amber-600" />
               )}
               {healthAudit.isHealthy
-                ? 'Curriculum 8×5×25 Check: All lessons packed'
-                : 'Curriculum Gaps Detected:'}
+                ? 'Curriculum 5×25 Multi-Subject: Packed & Synced'
+                : 'Curriculum Audit Found Fixable Issues:'}
             </span>
             <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-white/80 border border-black/5">
               {healthAudit.totalAssignedQuestions} Qs live
             </span>
-            {healthAudit.underfilledLessons.length > 0 && (
-              <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-amber-100 text-amber-900">
-                {healthAudit.underfilledLessons.length} incomplete (&lt;25 Qs)
+            <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200">
+              {healthAudit.completeNodesCount} Complete Node{healthAudit.completeNodesCount === 1 ? '' : 's'}
+            </span>
+            <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-200">
+              {healthAudit.incompleteNodesCount} Incomplete Node{healthAudit.incompleteNodesCount === 1 ? '' : 's'}
+            </span>
+            {healthAudit.isHealthy && healthAudit.underfilledLessons.length > 0 && (
+              <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-white/80 text-slate-600 border border-slate-200">
+                {healthAudit.underfilledLessons.length} open slot(s) ready for next PDF
+              </span>
+            )}
+            {healthAudit.mixedSubjectLegacyLessons > 0 && (
+              <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-orange-100 text-orange-900">
+                {healthAudit.mixedSubjectLegacyLessons} node(s) need 4-subject pack
+              </span>
+            )}
+            {healthAudit.nodesNeedingStatusSync > 0 && (
+              <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-indigo-100 text-indigo-900">
+                {healthAudit.nodesNeedingStatusSync} need Complete/Incomplete sync
+              </span>
+            )}
+            {healthAudit.misorderedNodesCount > 0 && (
+              <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-purple-100 text-purple-900">
+                {healthAudit.misorderedNodesCount} Complete node(s) out of order
+              </span>
+            )}
+            {healthAudit.fragmentedSubjectNodes > 0 && (
+              <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-amber-100 text-amber-950">
+                {healthAudit.packableCompleteNodesCount > 0
+                  ? `${healthAudit.packableCompleteNodesCount} new Complete node(s) can be packed`
+                  : `${healthAudit.fragmentedSubjectNodes} consolidatable gap(s)`}
               </span>
             )}
             {healthAudit.emptyLessonsCount > 0 && (
@@ -2448,9 +2583,9 @@ Do you want to proceed?`,
                 {healthAudit.emptyLessonsCount} empty (0 Qs)
               </span>
             )}
-            {healthAudit.fragmentedSubjectNodes > 0 && (
-              <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-orange-100 text-orange-900">
-                {healthAudit.fragmentedSubjectNodes} split subject stream(s)
+            {healthAudit.emptyOverflowUnitsCount > 0 && (
+              <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-rose-100 text-rose-800">
+                {healthAudit.emptyOverflowUnitsCount} empty overflow unit(s)
               </span>
             )}
             {healthAudit.waitingPoolQuestions > 0 && (
@@ -2466,7 +2601,7 @@ Do you want to proceed?`,
               disabled={actionLoading}
               className="shrink-0 bg-slate-900 hover:bg-slate-800 text-white px-3 py-1 rounded-lg text-[11px] font-medium transition-colors"
             >
-              Auto-Pack 25 / 5 / 8 →
+              Auto-Pack 5×25 Multi-Subject →
             </button>
           )}
         </div>
@@ -2522,6 +2657,49 @@ Do you want to proceed?`,
                 }}
                 className="w-full bg-white border border-gray-200 pl-8 pr-3 py-1.5 rounded-lg text-xs outline-none focus:border-indigo-500 text-gray-800"
               />
+            </div>
+
+            {/* Complete vs Incomplete Node Filter Tabs */}
+            <div className="grid grid-cols-3 gap-1 bg-slate-200/60 p-0.5 rounded-lg text-[11px] font-semibold">
+              <button
+                type="button"
+                onClick={() => setNodeStatusFilter('all')}
+                className={`py-1 rounded-md transition-colors ${
+                  nodeStatusFilter === 'all'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                All ({nodes.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setNodeStatusFilter('complete');
+                  setExpandedUnits(new Set(units.map((u) => u.id)));
+                }}
+                className={`py-1 rounded-md transition-colors ${
+                  nodeStatusFilter === 'complete'
+                    ? 'bg-emerald-600 text-white shadow-xs'
+                    : 'text-emerald-700 hover:bg-emerald-50/70'
+                }`}
+              >
+                Complete ({healthAudit.completeNodesCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setNodeStatusFilter('incomplete');
+                  setExpandedUnits(new Set(units.map((u) => u.id)));
+                }}
+                className={`py-1 rounded-md transition-colors ${
+                  nodeStatusFilter === 'incomplete'
+                    ? 'bg-amber-600 text-white shadow-xs'
+                    : 'text-amber-800 hover:bg-amber-50/70'
+                }`}
+              >
+                Incomplete ({healthAudit.incompleteNodesCount})
+              </button>
             </div>
           </div>
 
@@ -2612,11 +2790,20 @@ Do you want to proceed?`,
                             No nodes yet. Click + to add one.
                           </div>
                         ) : (
-                          unitNodes.map((node) => {
+                          unitNodes
+                            .filter((node) => {
+                              if (nodeStatusFilter === 'all') return true;
+                              return healthAudit.nodeAudits[node.id]?.status === nodeStatusFilter;
+                            })
+                            .map((node) => {
                             const isSelectedNode =
                               selection?.type === 'node' && selection.item.id === node.id;
                             const nodeLessons = lessons.filter((l) => l.node_id === node.id);
                             const isExpandedNode = expandedNodes.has(node.id);
+                            const auditSummary = healthAudit.nodeAudits[node.id];
+                            const isCompleteNode = auditSummary?.status === 'complete';
+                            const isIncompleteNode = auditSummary?.status === 'incomplete';
+                            const nodeQTotal = curriculumCounts.byNode.get(node.id) || 0;
 
                             return (
                               <div key={node.id}>
@@ -2668,12 +2855,32 @@ Do you want to proceed?`,
                                           ? 'text-yellow-500 shrink-0'
                                           : node.node_type === 'boss'
                                           ? 'text-red-500 shrink-0'
+                                          : isCompleteNode
+                                          ? 'text-emerald-600 shrink-0'
+                                          : isIncompleteNode
+                                          ? 'text-amber-500 shrink-0'
                                           : 'text-emerald-500 shrink-0'
                                       }
                                     />
                                     <span className="truncate">{node.title}</span>
                                   </div>
                                   <div className="flex items-center gap-1 shrink-0">
+                                    {isCompleteNode && (
+                                      <span
+                                        className="text-[9.5px] font-bold px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200"
+                                        title="Complete Multi-Subject Node (5/5 lessons • 125 Qs)"
+                                      >
+                                        Complete
+                                      </span>
+                                    )}
+                                    {isIncompleteNode && (
+                                      <span
+                                        className="text-[9.5px] font-bold px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-200"
+                                        title={`Incomplete Node (${nodeQTotal}/125 Qs). Automatically promotes to Complete when all 5 slots reach 25 Qs.`}
+                                      >
+                                        Incomplete • {nodeQTotal}
+                                      </span>
+                                    )}
                                     <span
                                       className={`text-[10px] font-medium px-1.5 py-0.5 rounded-full ${
                                         nodeLessons.length > 5
@@ -2967,13 +3174,15 @@ Do you want to proceed?`,
                         Node Type
                       </label>
                       <select
-                        value={editForm.node_type || 'learning'}
+                        value={editForm.node_type || 'incomplete'}
                         onChange={(e) =>
                           setEditForm({ ...editForm, node_type: e.target.value })
                         }
                         className="w-full border border-gray-300 rounded-lg px-3 py-2 bg-white text-gray-900 text-sm"
                       >
-                        <option value="learning">Learning</option>
+                        <option value="complete">Complete Node (5×25 Multi-Subject)</option>
+                        <option value="incomplete">Incomplete Node (In Progress)</option>
+                        <option value="learning">Learning (Standard)</option>
                         <option value="reward">Reward Chest</option>
                         <option value="boss">Boss Challenge</option>
                         <option value="milestone">Milestone Exam</option>
@@ -3009,6 +3218,77 @@ Do you want to proceed?`,
                         placeholder="Internal notes about this node..."
                       />
                     </div>
+
+                    {/* 5-LESSON MULTI-SUBJECT COMPLETION STATUS CARD */}
+                    {(() => {
+                      const summary = healthAudit.nodeAudits[selection.item.id];
+                      if (!summary || summary.status === 'special') return null;
+                      const isComp = summary.status === 'complete';
+                      return (
+                        <div
+                          className={`col-span-2 p-4 rounded-xl border ${
+                            isComp
+                              ? 'bg-emerald-50/70 border-emerald-200'
+                              : 'bg-amber-50/70 border-amber-200'
+                          }`}
+                        >
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-3">
+                            <div className="flex items-center gap-2">
+                              {isComp ? (
+                                <CheckCircle2 size={16} className="text-emerald-600 shrink-0" />
+                              ) : (
+                                <AlertTriangle size={16} className="text-amber-600 shrink-0" />
+                              )}
+                              <div>
+                                <div className="text-xs font-bold text-slate-900">
+                                  {isComp
+                                    ? 'Complete Multi-Subject Node (5/5 Lessons Ready)'
+                                    : `Incomplete Node (${summary.validQuestions}/${summary.targetQuestions} Qs)`}
+                                </div>
+                                <div className="text-[11px] text-slate-600">
+                                  {isComp
+                                    ? 'All 4 subjects + Mixed Boss Mix verified at 25 Qs per lesson.'
+                                    : 'Automatically promotes to Complete Node as soon as all 5 lessons reach 25 verified Qs.'}
+                                </div>
+                              </div>
+                            </div>
+                            <span
+                              className={`text-[11px] font-bold px-2.5 py-1 rounded-full border shrink-0 ${
+                                isComp
+                                  ? 'bg-emerald-600 text-white border-emerald-700'
+                                  : 'bg-amber-100 text-amber-900 border-amber-300'
+                              }`}
+                            >
+                              {isComp ? 'COMPLETE' : `${summary.fullSlotsCount}/5 SLOTS FULL`}
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-5 gap-2">
+                            {summary.slots.map((slot) => (
+                              <div
+                                key={slot.orderIndex}
+                                className={`p-2 rounded-lg border text-[11px] ${
+                                  slot.isFull
+                                    ? 'bg-white border-emerald-300 text-emerald-900'
+                                    : slot.count > 0
+                                    ? 'bg-white border-amber-300 text-amber-950'
+                                    : 'bg-slate-50 border-slate-200 text-slate-500'
+                                }`}
+                              >
+                                <div className="font-bold truncate">L{slot.orderIndex}: {slot.shortTag}</div>
+                                <div className="font-mono mt-0.5">
+                                  {slot.matchingSubjectCount}/{slot.target} Qs
+                                </div>
+                                {slot.foreignSubjectCount > 0 && (
+                                  <div className="text-[10px] text-rose-600 font-semibold mt-0.5">
+                                    {slot.foreignSubjectCount} off-subject
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })()}
 
                     {/* OVER-LIMIT WARNING & AUTO-CASCADE CARD */}
                     {(() => {
@@ -3077,16 +3357,16 @@ Do you want to proceed?`,
                       );
                     })()}
 
-                    {/* Quick Deterministic Pack Card for this node */}
+                    {/* Quick Deterministic Multi-Subject Pack Card for this node */}
                     <div className="col-span-2 pt-4 mt-2 border-t border-gray-100 bg-gray-50/80 p-4 rounded-xl border border-gray-200">
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                         <div>
                           <div className="text-xs font-bold text-gray-800 flex items-center gap-1.5">
                             <Sparkles size={14} className="text-indigo-600" />
-                            Auto-Pack Questions in this Node (Easy → Hard, 25 Qs/Lesson)
+                            Auto-Pack this Node (5×25 Multi-Subject, Easy → Hard)
                           </div>
                           <p className="text-[11px] text-gray-500 mt-0.5">
-                            Sorts existing questions L1 → L5, packs full 25-Q lessons sequentially (max 5/node), and removes empty 0-Q slots.
+                            Packs L1 Marathi, L2 GK, L3 Maths, L4 Reasoning &amp; L5 Mixed Boss (25 Qs each), promotes to Complete if 5/5 full, and removes empty 0-Q slots.
                           </p>
                         </div>
                         <div className="flex items-center gap-2">
@@ -3096,7 +3376,7 @@ Do you want to proceed?`,
                             disabled={actionLoading}
                             className="px-3.5 py-1.5 text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg shadow-xs transition-colors"
                           >
-                            Pack Easy → Hard (25 Qs/Lesson)
+                            Pack 5×25 Multi-Subject
                           </button>
                         </div>
                       </div>
@@ -4091,8 +4371,8 @@ Do you want to proceed?`,
                 <div className="space-y-3">
                   <div className="p-4 bg-emerald-50/70 border border-emerald-200 rounded-xl text-xs text-emerald-950 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                     <div>
-                      <strong>Live Slot-Fit Execution Plan (0 AI tokens):</strong>{' '}
-                      Sorted L1 → L5 inside each Subject; incomplete lessons (&lt;25) are filled before new lessons/nodes/units are added.
+                      <strong>Live 5-Lesson Multi-Subject Execution Plan (0 AI tokens):</strong>{' '}
+                      Sorted Easy → Hard; existing Incomplete nodes are topped up &amp; promoted to Complete first (L1 Marathi, L2 GK, L3 Maths, L4 Reasoning, L5 Mixed Boss).
                     </div>
                     <span className="shrink-0 bg-emerald-600 text-white font-bold px-3 py-1 rounded-full text-xs">
                       {incrementalFitPlan.stats.assignedCount} Slotted • {incrementalFitPlan.stats.waitingPoolCount} Pool
@@ -4106,13 +4386,17 @@ Do you want to proceed?`,
                   ) : (
                     <div className="space-y-2">
                       {incrementalFitPlan.operations.map((op, idx) => {
-                        const meta = SUBJECT_CATALOG[op.subject];
+                        const subjectLabel =
+                          op.subject === 'mixed'
+                            ? '4 Subjects (Boss)'
+                            : SUBJECT_CATALOG[op.subject].shortLabel;
                         const badgeMap = {
                           topup_lesson: 'bg-emerald-100 text-emerald-800 border-emerald-200',
                           new_lesson: 'bg-indigo-100 text-indigo-800 border-indigo-200',
                           new_node: 'bg-purple-100 text-purple-800 border-purple-200',
                           new_unit: 'bg-amber-100 text-amber-900 border-amber-200',
                           waiting_pool: 'bg-sky-100 text-sky-900 border-sky-200',
+                          promote_node: 'bg-emerald-600 text-white border-emerald-700',
                         };
                         const labelMap = {
                           topup_lesson: 'TOP-UP SLOT',
@@ -4120,6 +4404,7 @@ Do you want to proceed?`,
                           new_node: 'NEW NODE',
                           new_unit: 'NEW UNIT',
                           waiting_pool: 'WAITING POOL',
+                          promote_node: 'PROMOTE COMPLETE',
                         };
                         return (
                           <div
@@ -4133,7 +4418,7 @@ Do you want to proceed?`,
                               <span
                                 className="px-2 py-0.5 rounded text-[10px] font-semibold bg-slate-100 text-slate-700"
                               >
-                                {meta.shortLabel}
+                                {subjectLabel}
                               </span>
                               <span className="font-medium text-gray-800 truncate">
                                 {op.unitTitle} &gt; {op.nodeTitle}
@@ -4145,7 +4430,9 @@ Do you want to proceed?`,
                                 ? `${op.beforeCount} + ${op.addedCount} → ${op.afterCount}/25 Qs`
                                 : op.kind === 'waiting_pool'
                                 ? `${op.addedCount} Qs held cleanly`
-                                : 'Created for overflow'}
+                                : op.kind === 'promote_node'
+                                ? `Promoted → Complete (${op.afterCount}/${op.targetCapacity} Qs)`
+                                : 'Created for structure'}
                             </div>
                           </div>
                         );
@@ -4424,7 +4711,9 @@ Do you want to proceed?`,
                       onChange={(e) => setAddForm({ ...addForm, node_type: e.target.value })}
                       className="w-full border border-gray-300 rounded-xl px-3 py-2 text-sm bg-white text-gray-900"
                     >
-                      <option value="learning">Learning</option>
+                      <option value="incomplete">Incomplete (In Progress)</option>
+                      <option value="complete">Complete (5×25 Multi-Subject)</option>
+                      <option value="learning">Learning (Standard)</option>
                       <option value="reward">Reward Chest</option>
                       <option value="boss">Boss Challenge</option>
                       <option value="milestone">Milestone Exam</option>
@@ -4781,15 +5070,29 @@ Do you want to proceed?`,
         </div>
       )}
 
-      {/* --- AUDIT & AUTO-PACK PREVIEW MODAL (DETERMINISTIC 8x5x25) --- */}
-      {showRepairModal && repairPreviewPlan && (
+      {/* --- AUDIT & AUTO-PACK PREVIEW MODAL (MULTI-SUBJECT 5x25 COMPLETE VS INCOMPLETE) --- */}
+      {showRepairModal && repairPreviewPlan && (() => {
+        const s = repairPreviewPlan.summary;
+        const hasPendingDbChanges =
+          repairPreviewPlan.unitsToShift.length > 0 ||
+          s.movedQuestionsCount > 0 ||
+          s.createdUnits > 0 ||
+          s.deletedEmptyUnits > 0 ||
+          s.createdNodes > 0 ||
+          s.updatedNodes > 0 ||
+          s.createdLessons > 0 ||
+          s.updatedLessons > 0 ||
+          s.deletedEmptyLessons > 0 ||
+          s.deletedEmptyNodes > 0;
+
+        return (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4">
           <div className="bg-white rounded-2xl shadow-2xl max-w-lg w-full overflow-hidden border border-gray-100">
             <div className="p-5 border-b border-gray-100 bg-gray-50 flex items-center justify-between">
               <div>
-                <h3 className="font-bold text-gray-900 text-base">Audit &amp; Auto-Pack Curriculum</h3>
+                <h3 className="font-bold text-gray-900 text-base">Audit &amp; Multi-Subject Auto-Pack</h3>
                 <p className="text-xs text-gray-500 mt-0.5">
-                  Deterministic L1 → L5 packing: 25 Qs/Lesson, max 5 Lessons/Node, max 8 Nodes/Unit. Zero AI cost.
+                  Deterministic 5-Lesson Multi-Subject layout: L1 Marathi, L2 GK, L3 Maths, L4 Reasoning, L5 Mixed Boss (25 Qs each). Complete nodes come first; Incomplete nodes trail &amp; auto-promote when filled.
                 </p>
               </div>
               <button
@@ -4805,43 +5108,52 @@ Do you want to proceed?`,
                 <div className="p-3 bg-slate-50 rounded-xl border border-slate-200">
                   <div className="text-slate-500">Questions Repacked</div>
                   <div className="text-lg font-bold text-slate-900 mt-0.5">
-                    {repairPreviewPlan.summary.totalQuestionsRepacked} Qs
+                    {s.totalQuestionsRepacked} Qs
                   </div>
                   <div className="text-[11px] text-slate-500">
-                    {repairPreviewPlan.summary.movedQuestionsCount} question moves
+                    {s.movedQuestionsCount} question move(s)
                   </div>
                 </div>
                 <div className="p-3 bg-emerald-50 rounded-xl border border-emerald-200">
-                  <div className="text-emerald-700">Resulting Lessons</div>
+                  <div className="text-emerald-700">Complete vs Incomplete Nodes</div>
                   <div className="text-lg font-bold text-emerald-900 mt-0.5">
-                    {repairPreviewPlan.summary.full25LessonsAfter} Full (25 Qs)
+                    {s.completeNodesAfter} Complete • {s.incompleteNodesAfter} Incomplete
                   </div>
                   <div className="text-[11px] text-emerald-700">
-                    {repairPreviewPlan.summary.partialLessonsAfter} open tail slot(s)
+                    {s.full25LessonsAfter} Full (25 Qs) + {s.partialLessonsAfter} open slot(s)
                   </div>
                 </div>
                 <div className="p-3 bg-rose-50 rounded-xl border border-rose-200">
                   <div className="text-rose-700">Cleanup</div>
                   <div className="text-sm font-bold text-rose-900 mt-0.5">
-                    {repairPreviewPlan.summary.deletedEmptyLessons} empty lesson(s)
+                    {s.deletedEmptyLessons} empty lesson(s)
                   </div>
                   <div className="text-[11px] text-rose-700">
-                    {repairPreviewPlan.summary.deletedEmptyNodes} redundant node(s)
+                    {s.deletedEmptyNodes} redundant node(s){s.deletedEmptyUnits > 0 ? ` • ${s.deletedEmptyUnits} empty overflow unit(s)` : ''}
                   </div>
                 </div>
                 <div className="p-3 bg-indigo-50 rounded-xl border border-indigo-200">
-                  <div className="text-indigo-700">Overflow Expansion</div>
+                  <div className="text-indigo-700">Sync &amp; Expansion</div>
                   <div className="text-sm font-bold text-indigo-900 mt-0.5">
-                    +{repairPreviewPlan.summary.createdNodes} Nodes / +{repairPreviewPlan.summary.createdUnits} Units
+                    {s.updatedNodes} node sync • +{s.createdNodes} nodes
                   </div>
                   <div className="text-[11px] text-indigo-700">
-                    {repairPreviewPlan.summary.createdLessons} new lesson(s)
+                    {s.promotedNodesCount > 0 ? `${s.promotedNodesCount} promoted • ` : ''}+{s.createdLessons} lessons / +{s.createdUnits} units
                   </div>
                 </div>
               </div>
-              <p className="text-[11px] text-slate-600 leading-relaxed bg-slate-50 p-3 rounded-xl border border-slate-200">
-                Every node stays separated by Subject and packed Easy → Hard (25 per lesson) instead of evenly spreading small question counts across 5 lessons. Zero questions are deleted.
-              </p>
+              {hasPendingDbChanges ? (
+                <p className="text-[11px] text-slate-600 leading-relaxed bg-slate-50 p-3 rounded-xl border border-slate-200">
+                  Every Complete Node holds all 4 subjects + Mixed 4-Subject Boss (125 Qs total). Leftover surplus stays organized cleanly in Incomplete Nodes ready to auto-promote on your next PDF upload. Zero questions are deleted.
+                </p>
+              ) : (
+                <div className="text-[11px] text-emerald-800 leading-relaxed bg-emerald-50 p-3 rounded-xl border border-emerald-200 flex items-center gap-2 font-medium">
+                  <CheckCircle2 size={15} className="text-emerald-600 shrink-0" />
+                  <span>
+                    Curriculum is already 100% synced and packed into the 5×25 Multi-Subject layout! No database updates are needed right now.
+                  </span>
+                </div>
+              )}
             </div>
 
             <div className="p-4 bg-gray-50 border-t border-gray-100 flex items-center justify-end gap-2.5">
@@ -4850,11 +5162,11 @@ Do you want to proceed?`,
                 disabled={actionLoading}
                 className="px-4 py-2 border border-gray-300 rounded-xl text-xs font-semibold text-gray-700 hover:bg-white transition-colors"
               >
-                Cancel
+                {hasPendingDbChanges ? 'Cancel' : 'Close'}
               </button>
               <button
                 onClick={handleConfirmRepairPlan}
-                disabled={actionLoading}
+                disabled={actionLoading || !hasPendingDbChanges}
                 className="px-5 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50"
               >
                 {actionLoading ? (
@@ -4862,17 +5174,23 @@ Do you want to proceed?`,
                     <Loader2 size={14} className="animate-spin" />
                     {importProgress || 'Auto-Packing...'}
                   </>
-                ) : (
+                ) : hasPendingDbChanges ? (
                   <>
                     <Check size={14} />
                     Run Audit &amp; Auto-Pack Now
+                  </>
+                ) : (
+                  <>
+                    <CheckCircle2 size={14} />
+                    Already Synced &amp; Packed
                   </>
                 )}
               </button>
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
     </div>
   );
 }

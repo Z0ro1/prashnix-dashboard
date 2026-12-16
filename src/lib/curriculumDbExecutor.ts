@@ -89,6 +89,7 @@ export async function executeIncrementalFitPlan(
   insertedCount: number;
   reclaimedWaitingCount: number;
   waitingHeldCount: number;
+  promotedNodesCount: number;
   firstCreatedOrUpdatedLessonId: string | null;
 }> {
   const unitIdMap = new Map<string, string>();
@@ -146,6 +147,22 @@ export async function executeIncrementalFitPlan(
         .single();
       if (error) throw error;
       nodeIdMap.set(n.tempNodeId, data.id);
+    }
+  }
+
+  if (plan.lessonsToUpdate.length > 0) {
+    onProgress?.(`Updating ${plan.lessonsToUpdate.length} existing Lesson slot(s)...`);
+    for (const l of plan.lessonsToUpdate) {
+      const realNodeId = nodeIdMap.get(l.nodeId) || l.nodeId;
+      const { error } = await supabase
+        .from('lessons')
+        .update({
+          title: l.title,
+          order_index: l.orderIndex,
+          node_id: realNodeId,
+        })
+        .eq('id', l.id);
+      if (error) throw error;
     }
   }
 
@@ -286,10 +303,32 @@ export async function executeIncrementalFitPlan(
     if (error) throw error;
   }
 
+  if (plan.nodesToUpdate.length > 0) {
+    onProgress?.(`Syncing ${plan.nodesToUpdate.length} Node completion state(s)...`);
+    for (const n of plan.nodesToUpdate) {
+      const patch: Record<string, unknown> = {};
+      if (n.nodeType !== undefined) {
+        patch.node_type = n.nodeType;
+        if (n.nodeType === 'complete') patch.icon_name = 'star';
+        else if (n.nodeType === 'incomplete') patch.icon_name = 'clock';
+      }
+      if (n.orderIndex !== undefined) patch.order_index = n.orderIndex;
+      if (n.title !== undefined) patch.title = n.title;
+      if (n.unitId !== undefined) {
+        const targetUnitId = n.unitId;
+        patch.unit_id = unitIdMap.get(targetUnitId) || targetUnitId;
+      }
+      if (Object.keys(patch).length === 0) continue;
+      const { error } = await supabase.from('nodes').update(patch).eq('id', n.id);
+      if (error) throw error;
+    }
+  }
+
   return {
     insertedCount: newQuestionPayloads.length - waitingHeldCount,
     reclaimedWaitingCount,
     waitingHeldCount,
+    promotedNodesCount: plan.promotedNodeIds.length,
     firstCreatedOrUpdatedLessonId: firstLessonId,
   };
 }
@@ -355,6 +394,23 @@ export async function executeRepairCurriculumPlan(
         .single();
       if (error) throw error;
       nodeIdMap.set(n.tempNodeId, data.id);
+    }
+  }
+
+  if (plan.nodesToUpdate.length > 0) {
+    onProgress?.(`Syncing ${plan.nodesToUpdate.length} Node title(s), type(s), & order...`);
+    for (const n of plan.nodesToUpdate) {
+      const resolvedUnitId = unitIdMap.get(n.unitId) || n.unitId;
+      const patch: Record<string, unknown> = {
+        unit_id: resolvedUnitId,
+        title: n.title,
+        node_type: n.nodeType,
+        order_index: n.orderIndex,
+      };
+      if (n.nodeType === 'complete') patch.icon_name = 'star';
+      else if (n.nodeType === 'incomplete') patch.icon_name = 'clock';
+      const { error } = await supabase.from('nodes').update(patch).eq('id', n.id);
+      if (error) throw error;
     }
   }
 
@@ -431,6 +487,15 @@ export async function executeRepairCurriculumPlan(
     for (let i = 0; i < plan.nodeIdsToDelete.length; i += 50) {
       const batch = plan.nodeIdsToDelete.slice(i, i + 50);
       const { error } = await supabase.from('nodes').delete().in('id', batch);
+      if (error) throw error;
+    }
+  }
+
+  if (plan.unitIdsToDelete.length > 0) {
+    onProgress?.(`Removing ${plan.unitIdsToDelete.length} empty overflow unit(s)...`);
+    for (let i = 0; i < plan.unitIdsToDelete.length; i += 50) {
+      const batch = plan.unitIdsToDelete.slice(i, i + 50);
+      const { error } = await supabase.from('units').delete().in('id', batch);
       if (error) throw error;
     }
   }

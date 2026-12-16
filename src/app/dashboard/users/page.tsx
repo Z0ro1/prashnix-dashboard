@@ -35,7 +35,7 @@ export default function UsersPage() {
   const [formStreak, setFormStreak] = useState(0);
   const [formHearts, setFormHearts] = useState(5);
   const [formIsAdmin, setFormIsAdmin] = useState(false);
-  const [formAvatarId, setFormAvatarId] = useState('avatar_01');
+  const [formAvatarId, setFormAvatarId] = useState('Shlok.webp');
 
   // Fetch all users on mount
   useEffect(() => {
@@ -74,7 +74,7 @@ export default function UsersPage() {
     setFormStreak(user.streak_count || 0);
     setFormHearts(user.current_hearts !== undefined ? user.current_hearts : 5);
     setFormIsAdmin(Boolean(user.is_admin));
-    setFormAvatarId(user.avatar_id || 'avatar_01');
+    setFormAvatarId(user.avatar_id || 'Shlok.webp');
     setShowDeleteConfirm(false);
     setFeedbackMsg(null);
   };

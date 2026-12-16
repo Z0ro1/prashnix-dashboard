@@ -102,13 +102,187 @@ export const DIFFICULTY_RUBRIC: Record<DifficultyLevel, DifficultyMeta> = {
   },
 };
 
+export type LessonSlotSubject = SubjectKey | 'mixed';
+
+export interface MultiSubjectLessonSlotDef {
+  orderIndex: 1 | 2 | 3 | 4 | 5;
+  slotType: LessonSlotSubject;
+  title: string;
+  englishTitle: string;
+  shortTag: string;
+}
+
+export const MULTI_SUBJECT_LESSON_SLOTS: readonly MultiSubjectLessonSlotDef[] = [
+  {
+    orderIndex: 1,
+    slotType: 'marathi',
+    title: 'Lesson 1: मराठी व्याकरण',
+    englishTitle: 'Lesson 1: Marathi Grammar',
+    shortTag: 'मराठी',
+  },
+  {
+    orderIndex: 2,
+    slotType: 'gk',
+    title: 'Lesson 2: सामान्य ज्ञान व राज्यशास्त्र',
+    englishTitle: 'Lesson 2: GK & Indian Polity',
+    shortTag: 'GK',
+  },
+  {
+    orderIndex: 3,
+    slotType: 'maths',
+    title: 'Lesson 3: अंकगणित',
+    englishTitle: 'Lesson 3: Arithmetic',
+    shortTag: 'गणित',
+  },
+  {
+    orderIndex: 4,
+    slotType: 'reasoning',
+    title: 'Lesson 4: बुद्धिमत्ता चाचणी',
+    englishTitle: 'Lesson 4: Reasoning Ability',
+    shortTag: 'बुद्धिमत्ता',
+  },
+  {
+    orderIndex: 5,
+    slotType: 'mixed',
+    title: 'Lesson 5: संमिश्र महासराव (Boss)',
+    englishTitle: 'Lesson 5: Mixed 4-Subject Boss',
+    shortTag: 'Boss (4 Subj)',
+  },
+] as const;
+
 export const LESSON_TIER_TITLES = [
-  'पायाभूत सराव (Warmup)',
-  'संकल्पना दृढीकरण',
-  'मध्यम सराव संच',
-  'प्रगत PYQ सराव',
-  'वेग व अचूकता Boss',
+  'मराठी व्याकरण',
+  'सामान्य ज्ञान व राज्यशास्त्र',
+  'अंकगणित',
+  'बुद्धिमत्ता चाचणी',
+  'संमिश्र महासराव (Boss)',
 ];
+
+/**
+ * Returns the canonical Lesson slot definition (1..5) for Multi-Subject Nodes.
+ */
+export function getLessonSlotDefinition(orderIndex1Based: number): MultiSubjectLessonSlotDef {
+  return (
+    MULTI_SUBJECT_LESSON_SLOTS.find((s) => s.orderIndex === orderIndex1Based) ||
+    MULTI_SUBJECT_LESSON_SLOTS[4]
+  );
+}
+
+/**
+ * Returns the canonical Lesson slot order (1..4) for a dedicated single Subject.
+ */
+export function getSlotOrderForSubject(subject: SubjectKey): 1 | 2 | 3 | 4 {
+  if (subject === 'marathi') return 1;
+  if (subject === 'gk') return 2;
+  if (subject === 'maths') return 3;
+  return 4;
+}
+
+/**
+ * Computes balanced per-subject quotas inside Lesson 5 (Mixed 4-Subject Boss).
+ * Default 25 Qs => { marathi: 6, gk: 6, maths: 7, reasoning: 6 }.
+ */
+export function getMixedSlotSubjectQuotas(questionsPerLesson = 25): Record<SubjectKey, number> {
+  const target = Math.max(1, Math.round(questionsPerLesson));
+  if (target === 25) {
+    return { marathi: 6, gk: 6, maths: 7, reasoning: 6 };
+  }
+  const base = Math.floor(target / 4);
+  const rem = target % 4;
+  const quotas: Record<SubjectKey, number> = {
+    marathi: base,
+    gk: base,
+    maths: base,
+    reasoning: base,
+  };
+  const priorityOrder: SubjectKey[] = ['maths', 'marathi', 'gk', 'reasoning'];
+  for (let i = 0; i < rem; i++) {
+    quotas[priorityOrder[i]] += 1;
+  }
+  return quotas;
+}
+
+/**
+ * Normalizes question text across scripts (Devanagari digits -> ASCII digits, whitespace,
+ * zero-width joiners, and trailing punctuation) for reliable duplicate detection.
+ */
+export function normalizeQuestionTextForDedup(text: string): string {
+  const devanagariDigits = '०१२३४५६७८९';
+  const asciiConverted = (text || '').replace(/[०-९]/g, (ch) => {
+    const idx = devanagariDigits.indexOf(ch);
+    return idx >= 0 ? String(idx) : ch;
+  });
+
+  return asciiConverted
+    .trim()
+    .toLowerCase()
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\s+/g, ' ')
+    .replace(/\s*([?!.,:;।॥\-–/()])\s*/g, '$1')
+    .replace(/[?!.,:;।॥\-–]+$/g, '')
+    .trim();
+}
+
+/**
+ * Infers whether an existing lesson is dedicated to a single subject or is a Mixed 4-Subject Boss.
+ * Preserves legacy single-subject Boss lessons when all/most questions belong to 1 subject.
+ */
+export function inferLessonSlotFromTitleAndQuestions(
+  orderIndex: number,
+  title: string,
+  questions: Array<{ subject?: string | null; content?: { subject_tag?: string | null; text?: string } | null }>,
+  nodeIsMultiSubject = true
+): LessonSlotSubject {
+  const counts: Record<SubjectKey, number> = { marathi: 0, gk: 0, maths: 0, reasoning: 0 };
+  for (const q of questions) {
+    const subj = normalizeSubject(q.content?.subject_tag || q.subject || title, q.content?.text);
+    counts[subj] += 1;
+  }
+
+  const activeSubjects = SUBJECT_ORDER.filter((s) => counts[s] > 0);
+  const totalQs = activeSubjects.reduce((acc, s) => acc + counts[s], 0);
+  const t = (title || '').trim().toLowerCase();
+  const explicitlyMixedTitle =
+    t.includes('संमिश्र') || t.includes('mixed') || t.includes('4-subject') || t.includes('boss');
+
+  if (totalQs > 0) {
+    if (activeSubjects.length >= 2) {
+      const sorted = [...activeSubjects].sort((a, b) => counts[b] - counts[a]);
+      const dominantShare = counts[sorted[0]] / totalQs;
+      if (orderIndex === 5 || explicitlyMixedTitle || dominantShare < 0.8) {
+        return 'mixed';
+      }
+      return sorted[0];
+    }
+    if (explicitlyMixedTitle && (t.includes('संमिश्र') || t.includes('mixed') || t.includes('4-subject'))) {
+      return 'mixed';
+    }
+    return activeSubjects[0];
+  }
+
+  if (t.includes('मराठी') || t.includes('marathi')) return 'marathi';
+  if (t.includes('सामान्य ज्ञान') || t.includes('राज्यशास्त्र') || t.includes('gk')) return 'gk';
+  if (t.includes('अंकगणित') || t.includes('गणित') || t.includes('maths') || t.includes('arithmetic')) return 'maths';
+  if (t.includes('बुद्धिमत्ता') || t.includes('reasoning')) return 'reasoning';
+  if (explicitlyMixedTitle || (nodeIsMultiSubject && orderIndex === 5)) return 'mixed';
+
+  if (nodeIsMultiSubject && orderIndex >= 1 && orderIndex <= 4) {
+    return SUBJECT_ORDER[orderIndex - 1];
+  }
+  return 'gk';
+}
+
+export function buildMultiSubjectNodeTitle(
+  tier: 'beginner' | 'standard' | 'mastery' | 'custom',
+  checkpointNumber: number,
+  customUnitTitle?: string
+): string {
+  if (tier === 'beginner') return `पायाभूत संच ${checkpointNumber}`;
+  if (tier === 'standard') return `मध्यम सराव संच ${checkpointNumber}`;
+  if (tier === 'mastery') return `महासराव संच ${checkpointNumber}`;
+  const cleanCustom = (customUnitTitle || 'सराव').trim();
+  return `${cleanCustom} • संच ${checkpointNumber}`;
+}
 
 export const DEFAULT_EXTRACTION_PROMPT = `You are an experienced Maharashtra Police Bharti teacher preparing beginner-friendly practice sets.
 CRITICAL RULES:
@@ -422,14 +596,18 @@ export interface StructuredCurriculumUnitAssignment {
   unitTitle: string;
   unitColor: string;
   nodeTitle: string;
+  nodeType: 'complete' | 'incomplete';
   lessonTitle: string;
   subject: SubjectKey;
   difficultyLevel: DifficultyLevel;
 }
 
 /**
- * Assigns each question to a 4-Subject-per-Unit, 8-Nodes-per-Unit, 5-Lessons-per-Node,
- * 25-Questions-per-Lesson hierarchy sorted Easy -> Hard inside every Unit and Node.
+ * Assigns each question to a Multi-Subject-per-Node hierarchy (max 8 Nodes/Unit,
+ * 5 Lessons/Node: L1 Marathi, L2 GK, L3 Maths, L4 Reasoning, L5 Mixed Boss 6+6+7+6),
+ * ordered strictly Easy -> Hard within every tier and subject.
+ * Also differentiates 'complete' (5x25 = 125 Qs, all 4 subjects + Boss Mix) vs 'incomplete' nodes,
+ * placing Complete nodes before Incomplete nodes within each Unit tier.
  */
 export function buildCurriculumHierarchyAssignments<T extends CategorizedQuestionLike & { id: string }>(
   questions: T[],
@@ -438,64 +616,155 @@ export function buildCurriculumHierarchyAssignments<T extends CategorizedQuestio
     manualUnitTitle?: string;
     questionsPerLesson?: number;
     lessonsPerNode?: number;
+    nodesPerUnit?: number;
   }
 ): Array<T & StructuredCurriculumUnitAssignment> {
-  const qPerLesson = options.questionsPerLesson ?? 25;
-  const lessonsPerNode = options.lessonsPerNode ?? 5;
-  const qsPerNode = qPerLesson * lessonsPerNode; // 125
+  const qPerLesson = Math.max(1, options.questionsPerLesson ?? 25);
+  const lessonsPerNode = Math.max(1, options.lessonsPerNode ?? 5);
+  const nodesPerUnit = Math.max(1, options.nodesPerUnit ?? 8);
+  const mixedQuotas = getMixedSlotSubjectQuotas(qPerLesson);
 
-  // Bucket questions first by target Unit label, then inside Unit by Subject (Marathi, GK, Maths, Reasoning)
-  const unitBuckets = new Map<string, Map<SubjectKey, T[]>>();
+  type TierKey = 'beginner' | 'standard' | 'mastery' | 'custom';
+  const tierBuckets = new Map<
+    string,
+    { baseUnitTitle: string; tier: TierKey; bySubject: Record<SubjectKey, T[]> }
+  >();
 
   for (const q of questions) {
     const subj = normalizeSubject(q.subject, q.questionText);
     const diff = normalizeDifficulty(q.difficultyLevel, 3);
-    const unitTitle =
-      options.routingStrategy === 'single_unit' && options.manualUnitTitle?.trim()
-        ? options.manualUnitTitle.trim()
-        : DIFFICULTY_RUBRIC[diff].unitTitle;
+    const isCustom = options.routingStrategy === 'single_unit' && Boolean(options.manualUnitTitle?.trim());
+    const tier: TierKey = isCustom
+      ? 'custom'
+      : diff <= 2
+      ? 'beginner'
+      : diff === 3
+      ? 'standard'
+      : 'mastery';
+    const baseUnitTitle = isCustom ? options.manualUnitTitle!.trim() : DIFFICULTY_RUBRIC[diff].unitTitle;
+    const bucketKey = isCustom ? `custom:${baseUnitTitle}` : tier;
 
-    if (!unitBuckets.has(unitTitle)) {
-      unitBuckets.set(unitTitle, new Map());
+    if (!tierBuckets.has(bucketKey)) {
+      tierBuckets.set(bucketKey, {
+        baseUnitTitle,
+        tier,
+        bySubject: { marathi: [], gk: [], maths: [], reasoning: [] },
+      });
     }
-    const subjMap = unitBuckets.get(unitTitle)!;
-    if (!subjMap.has(subj)) {
-      subjMap.set(subj, []);
-    }
-    subjMap.get(subj)!.push(q);
+    tierBuckets.get(bucketKey)!.bySubject[subj].push(q);
   }
+
+  const orderedTiers: TierKey[] = ['beginner', 'standard', 'mastery', 'custom'];
+  const sortedBuckets = Array.from(tierBuckets.values()).sort(
+    (a, b) => orderedTiers.indexOf(a.tier) - orderedTiers.indexOf(b.tier)
+  );
 
   const assigned: Array<T & StructuredCurriculumUnitAssignment> = [];
 
-  for (const [unitTitle, subjMap] of unitBuckets.entries()) {
-    // Follow fixed 4-subject checkpoint sequence inside each Unit
-    for (const subj of SUBJECT_ORDER) {
-      const subjQuestions = sortQuestionsEasyToHard(subjMap.get(subj) || []);
-      const meta = SUBJECT_CATALOG[subj];
+  for (const bucket of sortedBuckets) {
+    const sortedBySubject: Record<SubjectKey, T[]> = {
+      marathi: sortQuestionsEasyToHard(bucket.bySubject.marathi),
+      gk: sortQuestionsEasyToHard(bucket.bySubject.gk),
+      maths: sortQuestionsEasyToHard(bucket.bySubject.maths),
+      reasoning: sortQuestionsEasyToHard(bucket.bySubject.reasoning),
+    };
+    const cursors: Record<SubjectKey, number> = { marathi: 0, gk: 0, maths: 0, reasoning: 0 };
+    const hasRemaining = () => SUBJECT_ORDER.some((s) => cursors[s] < sortedBySubject[s].length);
+    const canBuildCompleteNode = () =>
+      lessonsPerNode >= 5 &&
+      SUBJECT_ORDER.every(
+        (s) => sortedBySubject[s].length - cursors[s] >= qPerLesson + mixedQuotas[s]
+      );
 
-      subjQuestions.forEach((q, idx) => {
-        const diff = normalizeDifficulty(q.difficultyLevel, 3);
-        const nodeInSubjectIdx = Math.floor(idx / qsPerNode) + 1; // up to 2 nodes per subject = 8 nodes/unit
-        const lessonInNodeIdx = (Math.floor(idx / qPerLesson) % lessonsPerNode) + 1;
+    interface BuiltNodeTemp {
+      nodeType: 'complete' | 'incomplete';
+      slices: Array<{ subj: SubjectKey; lessonTitle: string; take: T[] }>;
+    }
+    const builtNodes: BuiltNodeTemp[] = [];
 
-        const nodeTitle =
-          subjQuestions.length > qsPerNode
-            ? `${meta.marathiLabel} • भाग ${nodeInSubjectIdx}`
-            : meta.marathiLabel;
+    // Pass 1: Build Complete Nodes first while all 4 subjects cover L1..L4 + L5 Boss Mix
+    while (canBuildCompleteNode()) {
+      const slices: BuiltNodeTemp['slices'] = [];
+      for (let slotIdx = 0; slotIdx < 4; slotIdx++) {
+        const subj = SUBJECT_ORDER[slotIdx];
+        const take = sortedBySubject[subj].slice(cursors[subj], cursors[subj] + qPerLesson);
+        cursors[subj] += take.length;
+        slices.push({ subj, lessonTitle: getLessonSlotDefinition(slotIdx + 1).title, take });
+      }
+      const bossSlot = getLessonSlotDefinition(5);
+      for (const subj of SUBJECT_ORDER) {
+        const take = sortedBySubject[subj].slice(cursors[subj], cursors[subj] + mixedQuotas[subj]);
+        cursors[subj] += take.length;
+        slices.push({ subj, lessonTitle: bossSlot.title, take });
+      }
+      builtNodes.push({ nodeType: 'complete', slices });
+    }
 
-        const lessonTierLabel =
-          LESSON_TIER_TITLES[lessonInNodeIdx - 1] || `सराव संच ${lessonInNodeIdx}`;
+    // Pass 2: Route remaining uneven surplus cleanly into Incomplete Nodes
+    while (hasRemaining()) {
+      const slices: BuiltNodeTemp['slices'] = [];
+      let totalTaken = 0;
+      const dedicatedSlotsCount = Math.min(4, lessonsPerNode);
+      for (let slotIdx = 0; slotIdx < dedicatedSlotsCount; slotIdx++) {
+        const subj = SUBJECT_ORDER[slotIdx];
+        const start = cursors[subj];
+        if (start >= sortedBySubject[subj].length) continue;
+        const take = sortedBySubject[subj].slice(start, start + qPerLesson);
+        cursors[subj] += take.length;
+        totalTaken += take.length;
+        slices.push({ subj, lessonTitle: getLessonSlotDefinition(slotIdx + 1).title, take });
+      }
 
-        assigned.push({
-          ...q,
-          subject: subj,
-          difficultyLevel: diff,
-          unitTitle,
-          unitColor: meta.themeColor,
-          nodeTitle,
-          lessonTitle: `Lesson ${lessonInNodeIdx}: ${lessonTierLabel}`,
-        });
+      if (lessonsPerNode >= 5) {
+        const remainingSubjects = SUBJECT_ORDER.filter(
+          (s) => cursors[s] < sortedBySubject[s].length
+        );
+        if (remainingSubjects.length >= 2) {
+          const bossSlot = getLessonSlotDefinition(5);
+          for (const subj of SUBJECT_ORDER) {
+            const start = cursors[subj];
+            if (start >= sortedBySubject[subj].length) continue;
+            const take = sortedBySubject[subj].slice(start, start + mixedQuotas[subj]);
+            cursors[subj] += take.length;
+            totalTaken += take.length;
+            slices.push({ subj, lessonTitle: bossSlot.title, take });
+          }
+        }
+      }
+
+      const isFullComplete =
+        lessonsPerNode === 5 &&
+        totalTaken === lessonsPerNode * qPerLesson &&
+        slices.some((s) => s.lessonTitle === getLessonSlotDefinition(5).title);
+      builtNodes.push({
+        nodeType: isFullComplete ? 'complete' : 'incomplete',
+        slices,
       });
+    }
+
+    let checkpointIdx = 0;
+    for (const built of builtNodes) {
+      checkpointIdx += 1;
+      const unitPart = Math.floor((checkpointIdx - 1) / nodesPerUnit) + 1;
+      const unitTitle =
+        unitPart === 1 ? bucket.baseUnitTitle : `${bucket.baseUnitTitle} • भाग ${unitPart}`;
+      const nodeTitle = buildMultiSubjectNodeTitle(bucket.tier, checkpointIdx, bucket.baseUnitTitle);
+
+      for (const slice of built.slices) {
+        const meta = SUBJECT_CATALOG[slice.subj];
+        for (const q of slice.take) {
+          assigned.push({
+            ...q,
+            subject: slice.subj,
+            difficultyLevel: normalizeDifficulty(q.difficultyLevel, 3),
+            unitTitle,
+            unitColor: meta.themeColor,
+            nodeTitle,
+            nodeType: built.nodeType,
+            lessonTitle: slice.lessonTitle,
+          });
+        }
+      }
     }
   }
 
