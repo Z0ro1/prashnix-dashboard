@@ -1952,20 +1952,20 @@ Do you want to proceed?`,
         setStagedRows([]);
 
         customAlert(
-          'Auto-Fit Complete!',
-          <div className="space-y-3 text-sm text-slate-300">
-            <p>Questions were sorted Easy → Hard per Subject and slotted into 5-lesson Multi-Subject Nodes (Incomplete nodes filled &amp; promoted first):</p>
-            <div className="grid grid-cols-2 gap-2 p-3 bg-slate-900/60 rounded-xl border border-slate-700/50 text-xs">
-              <div><span className="text-slate-400">Questions Placed:</span> <span className="font-bold text-emerald-400">{execRes.insertedCount}</span></div>
-              <div><span className="text-slate-400">Promoted to Complete:</span> <span className="font-bold text-emerald-300">{execRes.promotedNodesCount} Node(s)</span></div>
-              <div><span className="text-slate-400">Existing Lessons Topped Up:</span> <span className="font-bold text-white">{fitPlan.stats.toppedUpLessonsCount}</span></div>
-              <div><span className="text-slate-400">New Lessons Created:</span> <span className="font-bold text-white">{fitPlan.stats.createdLessonsCount}</span></div>
-              <div><span className="text-slate-400">New Nodes / Units:</span> <span className="font-bold text-white">{fitPlan.stats.createdNodesCount} Nodes • {fitPlan.stats.createdUnitsCount} Units</span></div>
+          'Auto-Fit Complete',
+          <div className="space-y-3 text-sm text-slate-600">
+            <p>Questions were sorted Easy → Hard per subject and placed into 5-lesson nodes (Incomplete nodes filled and promoted first):</p>
+            <div className="grid grid-cols-2 gap-2.5 p-3.5 bg-slate-50 rounded-xl border border-slate-200 text-xs">
+              <div><span className="text-slate-500">Questions Placed:</span> <span className="font-semibold text-slate-900">{execRes.insertedCount}</span></div>
+              <div><span className="text-slate-500">Promoted to Complete:</span> <span className="font-semibold text-emerald-700">{execRes.promotedNodesCount} Node(s)</span></div>
+              <div><span className="text-slate-500">Existing Lessons Topped Up:</span> <span className="font-semibold text-slate-900">{fitPlan.stats.toppedUpLessonsCount}</span></div>
+              <div><span className="text-slate-500">New Lessons Created:</span> <span className="font-semibold text-slate-900">{fitPlan.stats.createdLessonsCount}</span></div>
+              <div><span className="text-slate-500">New Nodes / Units:</span> <span className="font-semibold text-slate-900">{fitPlan.stats.createdNodesCount} Nodes • {fitPlan.stats.createdUnitsCount} Units</span></div>
               {execRes.reclaimedWaitingCount > 0 && (
-                <div><span className="text-slate-400">Reclaimed from Pool:</span> <span className="font-bold text-sky-400">{execRes.reclaimedWaitingCount}</span></div>
+                <div><span className="text-slate-500">Reclaimed from Pool:</span> <span className="font-semibold text-slate-900">{execRes.reclaimedWaitingCount}</span></div>
               )}
               {execRes.waitingHeldCount > 0 && (
-                <div><span className="text-slate-400">Held in Waiting Pool:</span> <span className="font-bold text-amber-400">{execRes.waitingHeldCount}</span></div>
+                <div><span className="text-slate-500">Held in Waiting Pool:</span> <span className="font-semibold text-amber-700">{execRes.waitingHeldCount}</span></div>
               )}
             </div>
           </div>,
@@ -4016,14 +4016,13 @@ Do you want to proceed?`,
             {/* Modal Header */}
             <div className="px-6 py-4 border-b border-slate-200 bg-slate-50/80 flex items-center justify-between shrink-0">
               <div>
-                <h3 className="text-lg font-semibold text-slate-900 flex items-center gap-2">
-                  <Sparkles className="text-slate-700" size={18} />
+                <h3 className="text-base font-semibold text-slate-900">
                   {isMegaCurriculum
-                    ? 'Automated Curriculum Pre-Flight Review'
+                    ? 'Curriculum Pre-Flight Review'
                     : 'Lesson Questions Pre-Flight Review'}
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Anti-duplicate scanner analyzed your questions against all existing rows in Supabase (locked units/nodes stay untouched).
+                  Checked against existing Supabase rows (complete and locked items stay untouched).
                 </p>
               </div>
               <button
@@ -4037,81 +4036,84 @@ Do you want to proceed?`,
             {/* Modal Summary KPI Cards */}
             <div className="px-6 py-3 bg-white border-b border-slate-200 grid grid-cols-2 sm:grid-cols-5 gap-3 shrink-0">
               <div className="p-3 bg-slate-50 rounded-xl border border-slate-200">
-                <div className="text-[11px] font-medium text-slate-500 uppercase">Total Staged</div>
-                <div className="text-lg font-semibold text-slate-900 mt-0.5">
+                <div className="text-[11px] font-medium text-slate-500">Total Staged</div>
+                <div className="text-lg font-semibold text-slate-900 mt-0.5 tabular-nums">
                   {stagedRows.length} Qs
                 </div>
                 {hierarchyMode === 'auto_fit' && incrementalFitPlan && incrementalFitPlan.stats.reclaimedWaitingPool > 0 && (
-                  <div className="text-[10px] font-medium text-slate-600">
-                    +{incrementalFitPlan.stats.reclaimedWaitingPool} from Pool
+                  <div className="text-[11px] text-slate-500">
+                    +{incrementalFitPlan.stats.reclaimedWaitingPool} from pool
                   </div>
                 )}
               </div>
-              <div className="p-3 bg-emerald-50/50 rounded-xl border border-emerald-200">
-                <div className="text-[11px] font-medium text-emerald-700 uppercase">
+              <div className="p-3 bg-slate-50 rounded-xl border border-slate-200">
+                <div className="text-[11px] font-medium text-slate-500">
                   {hierarchyMode === 'auto_fit' ? 'Slotted Live' : 'Ready (25 Qs/Lesson)'}
                 </div>
-                <div className="text-lg font-semibold text-emerald-900 mt-0.5">
+                <div className="text-lg font-semibold text-slate-900 mt-0.5 tabular-nums">
                   {hierarchyPreviewStats.questionsCount}
                 </div>
-                <div className="text-[10px] font-medium text-emerald-700">
+                <div className="text-[11px] text-slate-500 whitespace-nowrap">
                   {hierarchyMode === 'auto_fit' && incrementalFitPlan
-                    ? `${incrementalFitPlan.stats.toppedUpLessonsCount} top-up • ${incrementalFitPlan.stats.createdLessonsCount} new`
+                    ? `${incrementalFitPlan.stats.toppedUpLessonsCount} top-up · ${incrementalFitPlan.stats.createdLessonsCount} new`
                     : `${hierarchyPreviewStats.lessonsCount} full lessons`}
                 </div>
               </div>
               <div
                 className={`p-3 rounded-xl border ${
-                  hierarchyPreviewStats.abortedQuestionsCount > 0
-                    ? hierarchyMode === 'auto_fit'
-                      ? 'bg-amber-50/60 border-amber-200'
-                      : 'bg-rose-50/60 border-rose-200'
+                  hierarchyPreviewStats.abortedQuestionsCount > 0 && hierarchyMode !== 'auto_fit'
+                    ? 'bg-rose-50/60 border-rose-200'
                     : 'bg-slate-50 border-slate-200'
                 }`}
               >
                 <div
-                  className={`text-[11px] font-medium uppercase ${
-                    hierarchyMode === 'auto_fit' ? 'text-amber-800' : 'text-rose-700'
+                  className={`text-[11px] font-medium ${
+                    hierarchyPreviewStats.abortedQuestionsCount > 0 && hierarchyMode !== 'auto_fit'
+                      ? 'text-rose-700'
+                      : 'text-slate-500'
                   }`}
                 >
                   {hierarchyMode === 'auto_fit' ? 'Waiting Pool' : 'Aborted Leftover'}
                 </div>
                 <div
-                  className={`text-lg font-semibold mt-0.5 ${
-                    hierarchyMode === 'auto_fit' ? 'text-amber-950' : 'text-rose-900'
+                  className={`text-lg font-semibold mt-0.5 tabular-nums ${
+                    hierarchyPreviewStats.abortedQuestionsCount > 0
+                      ? hierarchyMode === 'auto_fit'
+                        ? 'text-amber-700'
+                        : 'text-rose-700'
+                      : 'text-slate-900'
                   }`}
                 >
                   {hierarchyPreviewStats.abortedQuestionsCount}
                 </div>
-                <div
-                  className={`text-[10px] font-medium ${
-                    hierarchyMode === 'auto_fit' ? 'text-amber-800' : 'text-rose-600'
-                  }`}
-                >
+                <div className="text-[11px] text-slate-500 whitespace-nowrap">
                   {hierarchyMode === 'auto_fit'
                     ? holdIncompleteTail
                       ? '<25 tail held cleanly'
-                      : 'Partial tail placed open'
-                    : '< 25 Qs (Incomplete lessons)'}
+                      : 'Partial tail placed'
+                    : '< 25 Qs (Incomplete)'}
                 </div>
               </div>
               <div className="p-3 bg-slate-50 rounded-xl border border-slate-200">
-                <div className="text-[11px] font-medium text-slate-500 uppercase">
-                  {hierarchyMode === 'auto_fit' ? 'New Expansion' : 'Hierarchy to Build'}
+                <div className="text-[11px] font-medium text-slate-500">
+                  {hierarchyMode === 'auto_fit' ? 'New Structure' : 'Hierarchy to Build'}
                 </div>
-                <div className="text-xs font-medium text-slate-900 mt-1">
-                  {hierarchyPreviewStats.unitsCount} Units • {hierarchyPreviewStats.nodesCount} Nodes • {hierarchyPreviewStats.lessonsCount} Lessons
+                <div className="text-xs font-medium text-slate-900 mt-1.5 leading-snug tabular-nums">
+                  {hierarchyPreviewStats.unitsCount}U · {hierarchyPreviewStats.nodesCount}N · {hierarchyPreviewStats.lessonsCount}L
+                </div>
+                <div className="text-[11px] text-slate-500 mt-0.5 whitespace-nowrap">
+                  Units · Nodes · Lessons
                 </div>
               </div>
               <div className={`p-3 rounded-xl border ${answerDistributionStats.isSkewed ? 'bg-rose-50/70 border-rose-200' : 'bg-slate-50 border-slate-200'}`}>
-                <div className={`text-[11px] font-medium uppercase ${answerDistributionStats.isSkewed ? 'text-rose-700' : 'text-slate-500'}`}>
+                <div className={`text-[11px] font-medium ${answerDistributionStats.isSkewed ? 'text-rose-700' : 'text-slate-500'}`}>
                   Answer Balance
                 </div>
-                <div className="text-xs font-medium mt-1 flex flex-wrap gap-1 font-mono">
-                  <span className={answerDistributionStats.percentages.A >= 70 ? 'text-rose-600 font-semibold' : 'text-slate-700'}>A:{answerDistributionStats.percentages.A}%</span>
-                  <span className={answerDistributionStats.percentages.B >= 70 ? 'text-rose-600 font-semibold' : 'text-slate-700'}>B:{answerDistributionStats.percentages.B}%</span>
-                  <span className={answerDistributionStats.percentages.C >= 70 ? 'text-rose-600 font-semibold' : 'text-slate-700'}>C:{answerDistributionStats.percentages.C}%</span>
-                  <span className={answerDistributionStats.percentages.D >= 70 ? 'text-rose-600 font-semibold' : 'text-slate-700'}>D:{answerDistributionStats.percentages.D}%</span>
+                <div className="text-[11px] font-medium mt-1.5 grid grid-cols-2 gap-x-2 gap-y-0.5 font-mono tabular-nums">
+                  <span className={answerDistributionStats.percentages.A >= 70 ? 'text-rose-600 font-semibold' : 'text-slate-700'}>A {answerDistributionStats.percentages.A}%</span>
+                  <span className={answerDistributionStats.percentages.B >= 70 ? 'text-rose-600 font-semibold' : 'text-slate-700'}>B {answerDistributionStats.percentages.B}%</span>
+                  <span className={answerDistributionStats.percentages.C >= 70 ? 'text-rose-600 font-semibold' : 'text-slate-700'}>C {answerDistributionStats.percentages.C}%</span>
+                  <span className={answerDistributionStats.percentages.D >= 70 ? 'text-rose-600 font-semibold' : 'text-slate-700'}>D {answerDistributionStats.percentages.D}%</span>
                 </div>
               </div>
             </div>
@@ -4150,9 +4152,8 @@ Do you want to proceed?`,
             {isMegaCurriculum && (
               <div className="mx-6 mt-3 p-3.5 bg-slate-50 border border-slate-200 rounded-xl flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs">
                 <div>
-                  <div className="font-semibold text-slate-900 flex items-center gap-1.5">
-                    <Sparkles size={14} className="text-slate-700" />
-                    Placement Strategy (8 Nodes/Unit • 5 Lessons/Node • 25 Qs/Lesson)
+                  <div className="font-semibold text-slate-900">
+                    Placement Strategy · 8 Nodes/Unit · 5 Lessons/Node · 25 Qs/Lesson
                   </div>
                   <p className="text-slate-500 text-[11px] mt-0.5">
                     {hierarchyMode === 'auto_fit'
@@ -4637,7 +4638,7 @@ Do you want to proceed?`,
                     .map((row, idx) => (
                       <div
                         key={row.id}
-                        className="p-3.5 bg-white border border-gray-200 rounded-xl text-xs space-y-1.5"
+                        className="p-3.5 bg-white border border-slate-200 rounded-xl text-xs space-y-1.5"
                       >
                         <div className="flex items-center justify-between">
                           <span className="font-mono text-slate-400 font-medium">#{idx + 1}</span>
@@ -4645,9 +4646,9 @@ Do you want to proceed?`,
                             {row.unitTitle} &gt; {row.nodeTitle} &gt; {row.lessonTitle}
                           </span>
                         </div>
-                        <div className="font-semibold text-gray-800 text-sm">{row.questionText}</div>
-                        <div className="text-gray-500 flex gap-2">
-                          <span className="font-medium text-emerald-600">
+                        <div className="font-semibold text-slate-900 text-sm">{row.questionText}</div>
+                        <div className="text-slate-500 flex gap-2">
+                          <span className="font-medium text-emerald-700">
                             Answer: {row.correctAnswer}
                           </span>
                           {row.pyqYear && <span>• PYQ: {row.pyqYear}</span>}
@@ -4661,18 +4662,18 @@ Do you want to proceed?`,
               {/* TAB 3: CURRICULUM BLUEPRINT HIERARCHY */}
               {stagingTab === 'hierarchy' && hierarchyMode === 'auto_fit' && incrementalFitPlan && (
                 <div className="space-y-3">
-                  <div className="p-4 bg-emerald-50/70 border border-emerald-200 rounded-xl text-xs text-emerald-950 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-600 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                     <div>
-                      <strong>Live 5-Lesson Multi-Subject Execution Plan (0 AI tokens):</strong>{' '}
-                      Sorted Easy → Hard; existing Incomplete nodes are topped up &amp; promoted to Complete first (L1 Marathi, L2 GK, L3 Maths, L4 Reasoning, L5 Mixed Boss).
+                      <span className="font-semibold text-slate-900">Placement plan:</span>{' '}
+                      Sorted Easy → Hard per subject. Incomplete nodes are filled and promoted first (L1 Marathi, L2 GK, L3 Maths, L4 Reasoning, L5 Mixed Boss).
                     </div>
-                    <span className="shrink-0 bg-emerald-600 text-white font-bold px-3 py-1 rounded-full text-xs">
-                      {incrementalFitPlan.stats.assignedCount} Slotted • {incrementalFitPlan.stats.waitingPoolCount} Pool
+                    <span className="shrink-0 bg-white border border-slate-200 text-slate-800 font-medium px-2.5 py-1 rounded-md text-[11px] tabular-nums">
+                      {incrementalFitPlan.stats.assignedCount} slotted · {incrementalFitPlan.stats.waitingPoolCount} pool
                     </span>
                   </div>
 
                   {incrementalFitPlan.operations.length === 0 ? (
-                    <div className="text-center py-8 text-xs text-gray-400">
+                    <div className="text-center py-8 text-xs text-slate-400">
                       No approved questions ready to fit. Check the Duplicates tab.
                     </div>
                   ) : (
@@ -4683,12 +4684,12 @@ Do you want to proceed?`,
                             ? '4 Subjects (Boss)'
                             : SUBJECT_CATALOG[op.subject].shortLabel;
                         const labelMap = {
-                          topup_lesson: 'TOP-UP SLOT',
-                          new_lesson: 'NEW LESSON',
-                          new_node: 'NEW NODE',
-                          new_unit: 'NEW UNIT',
-                          waiting_pool: 'WAITING POOL',
-                          promote_node: 'PROMOTE COMPLETE',
+                          topup_lesson: 'Top up',
+                          new_lesson: 'New lesson',
+                          new_node: 'New node',
+                          new_unit: 'New unit',
+                          waiting_pool: 'Waiting pool',
+                          promote_node: 'Promoted',
                         };
                           return (
                             <div
@@ -4697,17 +4698,17 @@ Do you want to proceed?`,
                             >
                               <div className="flex flex-wrap items-center gap-2 min-w-0">
                                 <span
-                                  className={`px-2 py-0.5 rounded font-medium text-[10px] border ${
+                                  className={`px-2 py-0.5 rounded-md font-medium text-[11px] border ${
                                     op.kind === 'promote_node'
-                                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                                       : op.kind === 'waiting_pool'
-                                      ? 'bg-amber-50 text-amber-800 border-amber-200'
-                                      : 'bg-slate-100 text-slate-800 border-slate-200'
+                                      ? 'bg-amber-50 text-amber-700 border-amber-200'
+                                      : 'bg-slate-100 text-slate-700 border-slate-200'
                                   }`}
                                 >
                                   {labelMap[op.kind]}
                                 </span>
-                                <span className="px-2 py-0.5 rounded text-[10px] font-medium bg-slate-50 text-slate-700 border border-slate-200">
+                                <span className="px-2 py-0.5 rounded-md text-[11px] font-medium bg-slate-50 text-slate-700 border border-slate-200">
                                   {subjectLabel}
                                 </span>
                                 <span className="font-medium text-slate-800 truncate">
@@ -4715,7 +4716,7 @@ Do you want to proceed?`,
                                   {op.lessonTitle ? ` > ${op.lessonTitle}` : ''}
                                 </span>
                               </div>
-                              <div className="font-mono text-[11px] font-medium text-slate-600 shrink-0">
+                              <div className="font-mono text-[11px] font-medium text-slate-600 shrink-0 tabular-nums">
                                 {op.kind === 'topup_lesson' || op.kind === 'new_lesson'
                                   ? `${op.beforeCount} + ${op.addedCount} → ${op.afterCount}/25 Qs`
                                   : op.kind === 'waiting_pool'
@@ -4897,7 +4898,7 @@ Do you want to proceed?`,
                   </>
                 ) : (
                   <>
-                    <Sparkles size={15} />
+                    <Check size={15} />
                     {hierarchyMode === 'auto_fit'
                       ? `Confirm & Auto-Fit (${hierarchyPreviewStats.questionsCount} Live${
                           incrementalFitPlan && incrementalFitPlan.waitingPoolRows.length > 0
