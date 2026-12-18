@@ -2,7 +2,7 @@
 import { useEffect, useState } from 'react';
 import { useRouter, usePathname } from 'next/navigation';
 import { supabase } from '@/lib/supabase';
-import { LogOut, LayoutDashboard, Users, HelpCircle, Trophy, BookOpen, Sparkles, Calendar, MessageSquare, Flag } from 'lucide-react';
+import { LogOut, LayoutDashboard, Users, HelpCircle, Trophy, BookOpen, Sparkles, FileText, Calendar, MessageSquare, Flag } from 'lucide-react';
 import Link from 'next/link';
 import { FeedbackProvider } from '@/components/FeedbackDialog';
 
@@ -78,6 +78,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     { href: '/dashboard/reports', label: 'Reported questions', icon: Flag, count: pendingReportsCount },
     { href: '/dashboard/curriculum', label: 'Curriculum', icon: BookOpen },
     { href: '/dashboard/extractor', label: 'PDF extractor', icon: Sparkles },
+    { href: '/dashboard/fast-extractor', label: 'Fast text extractor', icon: FileText },
     { href: '/dashboard/weekly-tests', label: 'Weekly tests', icon: Calendar },
   ];
 
