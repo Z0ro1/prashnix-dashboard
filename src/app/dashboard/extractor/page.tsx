@@ -96,10 +96,9 @@ const EXAM_TYPES = [
 ];
 
 const FALLBACK_MODELS: AvailableModelOption[] = [
-  { id: 'gemini-3-flash-preview', label: 'Gemini 3 Flash Preview (Recommended)' },
   { id: 'gemini-flash-latest', label: 'Gemini Flash Latest (Stable quota)' },
-  { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro (Best accuracy)' },
   { id: 'gemini-flash-lite-latest', label: 'Gemini Flash Lite Latest (High RPM)' },
+  { id: 'gemini-3-flash-preview', label: 'Gemini 3 Flash Preview (OCR)' },
 ];
 
 function getDifficultyBadgeClass(level: DifficultyLevel): string {
@@ -136,10 +135,13 @@ export default function PdfExtractorPage() {
   // Extracted Data
   const [extractedQuestions, setExtractedQuestions] = useState<ExtractedQuestion[]>([]);
   const [detectedExamTitle, setDetectedExamTitle] = useState<string>('');
+  const [failedChunkQueue, setFailedChunkQueue] = useState<ClientPdfChunk[]>([]);
+  const [pageRangeStart, setPageRangeStart] = useState<string>('');
+  const [pageRangeEnd, setPageRangeEnd] = useState<string>('');
 
   // Gemini Model, Key & API Token/Rate Monitor
   const [availableModels, setAvailableModels] = useState<AvailableModelOption[]>(FALLBACK_MODELS);
-  const [selectedModel, setSelectedModel] = useState<string>('gemini-3-flash-preview');
+  const [selectedModel, setSelectedModel] = useState<string>('gemini-flash-latest');
   const [syncingModels, setSyncingModels] = useState<boolean>(false);
   const [modelSource, setModelSource] = useState<'live' | 'fallback'>('fallback');
   const [hasEnvKey, setHasEnvKey] = useState<boolean>(true);
@@ -300,6 +302,207 @@ export default function PdfExtractorPage() {
     setPipelineLogs((prev) => [...prev.slice(-60), { time, msg, type }]);
   };
 
+  const executeChunkQueue = async ({
+    initialChunks,
+    useWeeklyDualBatch,
+    usedDisplayIds,
+    seenTexts,
+    collected,
+    onProgress,
+  }: {
+    initialChunks: ClientPdfChunk[];
+    useWeeklyDualBatch: boolean;
+    usedDisplayIds: Set<string>;
+    seenTexts: Set<string>;
+    collected: ExtractedQuestion[];
+    onProgress: (processed: number, estimatedTotal: number, chunkLabel: string) => void;
+  }): Promise<{
+    succeededChunks: number;
+    failedChunks: number;
+    failedList: ClientPdfChunk[];
+    extraSplitChunks: number;
+  }> => {
+    const chunkQueue: ClientPdfChunk[] = [...initialChunks];
+    let processed = 0;
+    let succeededChunks = 0;
+    let failedChunks = 0;
+    let extraSplitChunks = 0;
+    const failedList: ClientPdfChunk[] = [];
+    const chunkRetryMap = new Map<string, number>();
+
+    while (chunkQueue.length > 0) {
+      const chunk = chunkQueue.shift()!;
+      const estimatedTotal = processed + chunkQueue.length + 1;
+      const chunkLabel = `Pages ${chunk.startPage}-${chunk.endPage} (${
+        processed + 1
+      }/${estimatedTotal}, ${(chunk.byteLength / (1024 * 1024)).toFixed(2)} MB)`;
+
+      onProgress(processed, estimatedTotal, chunkLabel);
+
+      const chunkBlob = new Blob([new Uint8Array(chunk.bytes)], { type: 'application/pdf' });
+      const chunkFile = new File([chunkBlob], `slice_${chunk.startPage}_${chunk.endPage}.pdf`, {
+        type: 'application/pdf',
+      });
+
+      const chunkForm = new FormData();
+      chunkForm.append('file', chunkFile);
+      chunkForm.append('model', selectedModel);
+      chunkForm.append('extractionDepth', useWeeklyDualBatch ? 'weekly_test_100' : 'bulk_unlimited');
+      chunkForm.append('extractionScope', extractionScope);
+      chunkForm.append('customPrompt', customPrompt);
+      chunkForm.append('excludeDisplayIds', Array.from(usedDisplayIds).slice(0, 500).join(','));
+      if (customApiKey.trim()) chunkForm.append('apiKey', customApiKey.trim());
+
+      const attemptSplitAndRequeue = async (reasonMsg: string): Promise<boolean> => {
+        if (chunk.endPage <= chunk.startPage) return false;
+        try {
+          const halves = await splitChunkInHalf(chunk);
+          if (!halves) return false;
+          const [firstHalf, secondHalf] = halves;
+          chunkQueue.unshift(firstHalf, secondHalf);
+          extraSplitChunks += 1;
+          addPipelineLog(
+            `[${chunkLabel}] Slow/heavy slice (${reasonMsg}) → auto-splitting into ${firstHalf.startPage}-${firstHalf.endPage} & ${secondHalf.startPage}-${secondHalf.endPage}.`,
+            'warn'
+          );
+          return true;
+        } catch {
+          return false;
+        }
+      };
+
+      const controller = new AbortController();
+      const clientTimeout = setTimeout(() => controller.abort(), 165_000);
+
+      try {
+        const res = await fetch('/api/ai/extract-pdf', {
+          method: 'POST',
+          body: chunkForm,
+          signal: controller.signal,
+        });
+        const parsedRes = await safeParseJsonResponse<{
+          error?: string;
+          examTitle?: string;
+          modelUsed?: string;
+          questions?: ExtractedQuestion[];
+          usage?: { totalTokenCount?: number };
+          rateLimited?: boolean;
+        }>(res);
+
+        setSessionRequestsCount((prev) => prev + (useWeeklyDualBatch ? 2 : 1));
+        if (parsedRes.data?.usage?.totalTokenCount) {
+          setSessionTokensUsed((prev) => prev + (parsedRes.data?.usage?.totalTokenCount || 0));
+        }
+        if (parsedRes.status === 429 || parsedRes.data?.rateLimited) {
+          setRateStatus('rate_limited');
+        }
+
+        if (!parsedRes.ok || !parsedRes.data) {
+          const errMsg = parsedRes.errorMessage || '';
+          const isTransientCapacity =
+            parsedRes.status === 503 ||
+            parsedRes.status === 429 ||
+            /high demand|overloaded|unavailable|rate limit|quota/i.test(errMsg);
+          const chunkKey = `${chunk.startPage}-${chunk.endPage}`;
+          const prevRetries = chunkRetryMap.get(chunkKey) || 0;
+
+          if (isTransientCapacity && prevRetries < 2) {
+            const nextRetry = prevRetries + 1;
+            chunkRetryMap.set(chunkKey, nextRetry);
+            const waitSec = nextRetry * 6;
+            addPipelineLog(
+              `[${chunkLabel}] Gemini busy — waiting ${waitSec}s before retry ${nextRetry}/2...`,
+              'warn'
+            );
+            setProcessingStatus(`[${chunkLabel}] Gemini busy — retrying in ${waitSec}s (${nextRetry}/2)...`);
+            await new Promise((r) => setTimeout(r, waitSec * 1000));
+            chunkQueue.unshift(chunk);
+            continue;
+          }
+
+          if (
+            isTimeoutOrHeavyError(parsedRes.status, parsedRes.errorMessage) &&
+            (await attemptSplitAndRequeue(`HTTP ${parsedRes.status}`))
+          ) {
+            continue;
+          }
+          failedChunks++;
+          failedList.push(chunk);
+          processed++;
+          addPipelineLog(
+            `[${chunkLabel}] Failed: ${parsedRes.errorMessage || 'Server error'}`,
+            'error'
+          );
+          continue;
+        }
+
+        succeededChunks++;
+        processed++;
+        const data = parsedRes.data;
+
+        if (data.examTitle && !detectedExamTitle) {
+          setDetectedExamTitle(data.examTitle);
+          setTestTitle(data.examTitle);
+        }
+
+        let addedCount = 0;
+        for (const q of data.questions || []) {
+          const norm = q.questionText.trim().toLowerCase();
+          if (!seenTexts.has(norm)) {
+            seenTexts.add(norm);
+            const safeId =
+              isValid6DigitId(q.displayId) && !usedDisplayIds.has(q.displayId)
+                ? q.displayId
+                : generateUnique6DigitId(usedDisplayIds);
+            usedDisplayIds.add(safeId);
+            collected.push({ ...q, displayId: safeId });
+            addedCount++;
+          }
+        }
+
+        const sortedLive = sortQuestionsEasyToHard(collected).map((q, idx) => ({
+          ...q,
+          rowIndex: idx + 1,
+        }));
+        setExtractedQuestions(sortedLive);
+
+        if (sortedLive.length > 0) {
+          setStepStates((prev) => ({ ...prev, 4: 'running', 5: 'running' }));
+        }
+
+        addPipelineLog(
+          `[${chunkLabel}] Extracted ${addedCount} Qs • Tokens: ${
+            data.usage?.totalTokenCount?.toLocaleString() || '0'
+          } • Running total: ${sortedLive.length}`,
+          'success'
+        );
+      } catch (chunkErr: unknown) {
+        const errMsg = chunkErr instanceof Error ? chunkErr.message : 'Request failed';
+        const isAbort =
+          chunkErr instanceof Error &&
+          (chunkErr.name === 'AbortError' || errMsg.toLowerCase().includes('abort'));
+        if ((isAbort || isTimeoutOrHeavyError(0, errMsg)) && (await attemptSplitAndRequeue('timeout'))) {
+          continue;
+        }
+        failedChunks++;
+        failedList.push(chunk);
+        processed++;
+        addPipelineLog(
+          `[${chunkLabel}] Error: ${isAbort ? 'Timed out waiting for AI response' : errMsg}`,
+          'error'
+        );
+      } finally {
+        clearTimeout(clientTimeout);
+      }
+
+      if (chunkQueue.length > 0) {
+        await new Promise((r) => setTimeout(r, 1200));
+      }
+    }
+
+    return { succeededChunks, failedChunks, failedList, extraSplitChunks };
+  };
+
   const handleStartBatchExtraction = async () => {
     if (pdfFiles.length === 0) {
       toast('warning', 'Drop PDFs first', 'Please select one or more PDF files.');
@@ -312,11 +515,17 @@ export default function PdfExtractorPage() {
       return;
     }
 
+    const startPageFilter = parseInt(pageRangeStart, 10);
+    const endPageFilter = parseInt(pageRangeEnd, 10);
+    const hasStartFilter = !Number.isNaN(startPageFilter) && startPageFilter >= 1;
+    const hasEndFilter = !Number.isNaN(endPageFilter) && endPageFilter >= 1;
+
     setIsExtracting(true);
     setPipelineOutcome('running');
     setProgressPercent(4);
     setElapsedSeconds(0);
     setExtractedQuestions([]);
+    setFailedChunkQueue([]);
     setRateStatus('ready');
     setStepStates({ 1: 'running', 2: 'waiting', 3: 'waiting', 4: 'waiting', 5: 'waiting', 6: 'waiting' });
 
@@ -326,7 +535,7 @@ export default function PdfExtractorPage() {
         time: nowStr(),
         msg: `Initialized pipeline • Model: ${selectedModel} • Scope: ${
           extractionScope === 'beginner_only' ? 'Beginner Filter (L1–L2)' : 'Extract All + Sort L1–L5'
-        }`,
+        }${hasStartFilter || hasEndFilter ? ` • Pages ${hasStartFilter ? startPageFilter : 1}–${hasEndFilter ? endPageFilter : 'end'}` : ''}`,
         type: 'info',
       },
     ]);
@@ -340,7 +549,7 @@ export default function PdfExtractorPage() {
     const usedDisplayIds = await fetchExistingQuestionDisplayIds().catch(() => new Set<string>());
     const seenTexts = new Set<string>();
     const collected: ExtractedQuestion[] = [];
-    let detectedTitle = detectedExamTitle;
+    const allFailedChunks: ClientPdfChunk[] = [];
 
     let totalPlannedChunks = 0;
     let succeededChunks = 0;
@@ -378,7 +587,13 @@ export default function PdfExtractorPage() {
           continue;
         }
 
-        const { totalPages, chunks, oversizedSinglePages } = sliceResult;
+        const { totalPages, chunks: rawChunks, oversizedSinglePages } = sliceResult;
+        const chunks = rawChunks.filter((c) => {
+          if (hasStartFilter && c.endPage < startPageFilter) return false;
+          if (hasEndFilter && c.startPage > endPageFilter) return false;
+          return true;
+        });
+
         addPipelineLog(
           `"${file.name}" has ${totalPages} page(s) → prepared ${chunks.length} upload chunk(s) (each ≤ 3.2 MB).`
         );
@@ -411,189 +626,30 @@ export default function PdfExtractorPage() {
         const useWeeklyDualBatch =
           extractionDepth === 'weekly_test_100' && chunks.length === 1 && chunks[0].byteLength <= MAX_VERCEL_CHUNK_BYTES;
 
-        const chunkQueue: ClientPdfChunk[] = [...chunks];
-        let processedForFile = 0;
-        const chunkRetryMap = new Map<string, number>();
-
-        while (chunkQueue.length > 0) {
-          const chunk = chunkQueue.shift()!;
-          const estimatedTotalForFile = processedForFile + chunkQueue.length + 1;
-          const chunkLabel = `Pages ${chunk.startPage}-${chunk.endPage} (${
-            processedForFile + 1
-          }/${estimatedTotalForFile}, ${(chunk.byteLength / (1024 * 1024)).toFixed(2)} MB)`;
-
-          const fileShare = 1 / pdfFiles.length;
-          const chunkFraction = (processedForFile + 0.3) / Math.max(1, estimatedTotalForFile);
-          const prog = Math.min(92, Math.round((i * fileShare + chunkFraction * fileShare) * 84 + 8));
-          setProgressPercent(prog);
-          setProcessingStatus(
-            `[${chunkLabel}] Extracting MCQs & sorting Easy → Hard... (${collected.length} Qs extracted)`
-          );
-
-          const chunkBlob = new Blob([new Uint8Array(chunk.bytes)], { type: 'application/pdf' });
-          const chunkFile = new File([chunkBlob], `slice_${chunk.startPage}_${chunk.endPage}.pdf`, {
-            type: 'application/pdf',
-          });
-
-          const chunkForm = new FormData();
-          chunkForm.append('file', chunkFile);
-          chunkForm.append('model', selectedModel);
-          chunkForm.append('extractionDepth', useWeeklyDualBatch ? 'weekly_test_100' : 'bulk_unlimited');
-          chunkForm.append('extractionScope', extractionScope);
-          chunkForm.append('customPrompt', customPrompt);
-          chunkForm.append('excludeDisplayIds', Array.from(usedDisplayIds).slice(0, 500).join(','));
-          if (customApiKey.trim()) chunkForm.append('apiKey', customApiKey.trim());
-
-          const attemptSplitAndRequeue = async (reasonMsg: string): Promise<boolean> => {
-            if (chunk.endPage <= chunk.startPage) return false;
-            try {
-              const halves = await splitChunkInHalf(chunk);
-              if (!halves) return false;
-              const [firstHalf, secondHalf] = halves;
-              chunkQueue.unshift(firstHalf, secondHalf);
-              totalPlannedChunks += 1;
-              addPipelineLog(
-                `[${chunkLabel}] Slow/heavy slice (${reasonMsg}) → auto-splitting into ${firstHalf.startPage}-${firstHalf.endPage} & ${secondHalf.startPage}-${secondHalf.endPage}.`,
-                'warn'
-              );
-              return true;
-            } catch {
-              return false;
-            }
-          };
-
-          const controller = new AbortController();
-          const clientTimeout = setTimeout(() => controller.abort(), 165_000);
-
-          try {
-            const res = await fetch('/api/ai/extract-pdf', {
-              method: 'POST',
-              body: chunkForm,
-              signal: controller.signal,
-            });
-            const parsedRes = await safeParseJsonResponse<{
-              error?: string;
-              examTitle?: string;
-              modelUsed?: string;
-              questions?: ExtractedQuestion[];
-              usage?: { totalTokenCount?: number };
-              rateLimited?: boolean;
-            }>(res);
-
-            setSessionRequestsCount((prev) => prev + (useWeeklyDualBatch ? 2 : 1));
-            if (parsedRes.data?.usage?.totalTokenCount) {
-              setSessionTokensUsed((prev) => prev + (parsedRes.data?.usage?.totalTokenCount || 0));
-            }
-            if (parsedRes.status === 429 || parsedRes.data?.rateLimited) {
-              setRateStatus('rate_limited');
-            }
-
-            if (!parsedRes.ok || !parsedRes.data) {
-              const errMsg = parsedRes.errorMessage || '';
-              const isTransientCapacity =
-                parsedRes.status === 503 ||
-                parsedRes.status === 429 ||
-                /high demand|overloaded|unavailable|rate limit|quota/i.test(errMsg);
-              const chunkKey = `${chunk.startPage}-${chunk.endPage}`;
-              const prevRetries = chunkRetryMap.get(chunkKey) || 0;
-
-              if (isTransientCapacity && prevRetries < 2) {
-                const nextRetry = prevRetries + 1;
-                chunkRetryMap.set(chunkKey, nextRetry);
-                const waitSec = nextRetry * 6;
-                addPipelineLog(
-                  `[${chunkLabel}] Gemini busy — waiting ${waitSec}s before retry ${nextRetry}/2...`,
-                  'warn'
-                );
-                setProcessingStatus(`[${chunkLabel}] Gemini busy — retrying in ${waitSec}s (${nextRetry}/2)...`);
-                await new Promise((r) => setTimeout(r, waitSec * 1000));
-                chunkQueue.unshift(chunk);
-                continue;
-              }
-
-              if (
-                isTimeoutOrHeavyError(parsedRes.status, parsedRes.errorMessage) &&
-                (await attemptSplitAndRequeue(`HTTP ${parsedRes.status}`))
-              ) {
-                continue;
-              }
-              failedChunks++;
-              processedForFile++;
-              addPipelineLog(
-                `[${chunkLabel}] Failed: ${parsedRes.errorMessage || 'Server error'}`,
-                'error'
-              );
-              continue;
-            }
-
-            succeededChunks++;
-            processedForFile++;
-            const data = parsedRes.data;
-
-            if (data.examTitle && !detectedTitle) {
-              detectedTitle = data.examTitle;
-              setDetectedExamTitle(data.examTitle);
-              setTestTitle(data.examTitle);
-            }
-
-            let addedCount = 0;
-            for (const q of data.questions || []) {
-              const norm = q.questionText.trim().toLowerCase();
-              if (!seenTexts.has(norm)) {
-                seenTexts.add(norm);
-                const safeId =
-                  isValid6DigitId(q.displayId) && !usedDisplayIds.has(q.displayId)
-                    ? q.displayId
-                    : generateUnique6DigitId(usedDisplayIds);
-                usedDisplayIds.add(safeId);
-                collected.push({ ...q, displayId: safeId });
-                addedCount++;
-              }
-            }
-
-            const sortedLive = sortQuestionsEasyToHard(collected).map((q, idx) => ({
-              ...q,
-              rowIndex: idx + 1,
-            }));
-            setExtractedQuestions(sortedLive);
-
-            if (sortedLive.length > 0) {
-              setStepStates((prev) => ({ ...prev, 4: 'running', 5: 'running' }));
-            }
-
-            const completedProg = Math.min(
-              95,
-              Math.round((i * fileShare + (processedForFile / Math.max(1, estimatedTotalForFile)) * fileShare) * 84 + 8)
+        const batchResult = await executeChunkQueue({
+          initialChunks: chunks,
+          useWeeklyDualBatch,
+          usedDisplayIds,
+          seenTexts,
+          collected,
+          onProgress: (processed, estimatedTotal, chunkLabel) => {
+            const fileShare = 1 / pdfFiles.length;
+            const chunkFraction = (processed + 0.3) / Math.max(1, estimatedTotal);
+            const prog = Math.min(92, Math.round((i * fileShare + chunkFraction * fileShare) * 84 + 8));
+            setProgressPercent(prog);
+            setProcessingStatus(
+              `[${chunkLabel}] Extracting MCQs & sorting Easy → Hard... (${collected.length} Qs extracted)`
             );
-            setProgressPercent(completedProg);
+          },
+        });
 
-            addPipelineLog(
-              `[${chunkLabel}] Extracted ${addedCount} Qs • Tokens: ${
-                data.usage?.totalTokenCount?.toLocaleString() || '0'
-              } • Running total: ${sortedLive.length}`,
-              'success'
-            );
-          } catch (chunkErr: unknown) {
-            const errMsg =
-              chunkErr instanceof Error ? chunkErr.message : 'Request failed';
-            const isAbort =
-              chunkErr instanceof Error &&
-              (chunkErr.name === 'AbortError' || errMsg.toLowerCase().includes('abort'));
-            if ((isAbort || isTimeoutOrHeavyError(0, errMsg)) && (await attemptSplitAndRequeue('timeout'))) {
-              continue;
-            }
-            failedChunks++;
-            processedForFile++;
-            addPipelineLog(
-              `[${chunkLabel}] Error: ${isAbort ? 'Timed out waiting for AI response' : errMsg}`,
-              'error'
-            );
-          } finally {
-            clearTimeout(clientTimeout);
-          }
-        }
+        totalPlannedChunks += batchResult.extraSplitChunks;
+        succeededChunks += batchResult.succeededChunks;
+        failedChunks += batchResult.failedChunks;
+        allFailedChunks.push(...batchResult.failedList);
       }
 
+      setFailedChunkQueue(allFailedChunks);
       const finalSorted = sortQuestionsEasyToHard(collected).map((q, idx) => ({
         ...q,
         rowIndex: idx + 1,
@@ -642,6 +698,70 @@ export default function PdfExtractorPage() {
       setProcessingStatus(msg);
       addPipelineLog(`Extraction halted: ${msg}`, 'error');
       customAlert('Extraction Failed', msg, 'error');
+    } finally {
+      clearInterval(timerInterval);
+      setIsExtracting(false);
+    }
+  };
+
+  const handleRetryFailedChunks = async () => {
+    if (failedChunkQueue.length === 0 || isExtracting) return;
+
+    setIsExtracting(true);
+    setPipelineOutcome('running');
+    setProgressPercent(10);
+    setStepStates((prev) => ({ ...prev, 3: 'running', 6: 'waiting' }));
+    addPipelineLog(`Retrying ${failedChunkQueue.length} failed chunk(s) using ${selectedModel}...`, 'info');
+
+    const timerInterval = setInterval(() => {
+      setElapsedSeconds((prev) => prev + 1);
+    }, 1000);
+
+    try {
+      const usedDisplayIds = await fetchExistingQuestionDisplayIds().catch(() => new Set<string>());
+      const seenTexts = new Set<string>();
+      for (const existing of extractedQuestions) {
+        seenTexts.add(existing.questionText.trim().toLowerCase());
+        if (existing.displayId) usedDisplayIds.add(existing.displayId);
+      }
+      const collected: ExtractedQuestion[] = [...extractedQuestions];
+
+      const batchResult = await executeChunkQueue({
+        initialChunks: failedChunkQueue,
+        useWeeklyDualBatch: false,
+        usedDisplayIds,
+        seenTexts,
+        collected,
+        onProgress: (processed, estimatedTotal, chunkLabel) => {
+          const prog = Math.min(95, Math.round(((processed + 0.3) / Math.max(1, estimatedTotal)) * 85 + 10));
+          setProgressPercent(prog);
+          setProcessingStatus(`[Retry ${chunkLabel}] Extracting MCQs... (${collected.length} total Qs)`);
+        },
+      });
+
+      setFailedChunkQueue(batchResult.failedList);
+      const finalSorted = sortQuestionsEasyToHard(collected).map((q, idx) => ({
+        ...q,
+        rowIndex: idx + 1,
+      }));
+      setExtractedQuestions(finalSorted);
+      setShowQuestionsList(finalSorted.length > 0);
+
+      if (batchResult.failedList.length === 0) {
+        setPipelineOutcome('success');
+        setProgressPercent(100);
+        setProcessingStatus(`Retry complete: all chunks succeeded (${finalSorted.length} total Qs).`);
+        setStepStates({ 1: 'done', 2: 'done', 3: 'done', 4: 'done', 5: 'done', 6: 'done' });
+        toast('success', 'Retry Complete', `All failed pages succeeded! Total: ${finalSorted.length} Qs.`);
+      } else {
+        setPipelineOutcome('partial');
+        setProgressPercent(100);
+        setProcessingStatus(
+          `Extracted ${finalSorted.length} Qs (${batchResult.failedList.length} chunk(s) still failed).`
+        );
+        setStepStates({ 1: 'done', 2: 'done', 3: 'partial', 4: 'done', 5: 'done', 6: 'partial' });
+        toast('warning', 'Partial Retry', `${batchResult.failedList.length} chunk(s) still failed.`);
+      }
     } finally {
       clearInterval(timerInterval);
       setIsExtracting(false);
@@ -1070,6 +1190,29 @@ export default function PdfExtractorPage() {
                 >
                   Weekly test (100 Qs)
                 </button>
+              </div>
+            </div>
+
+            <div>
+              <span className="block text-[11px] font-medium text-slate-500 mb-1">Page range (optional)</span>
+              <div className="inline-flex items-center gap-1.5">
+                <input
+                  type="number"
+                  min={1}
+                  placeholder="From"
+                  value={pageRangeStart}
+                  onChange={(e) => setPageRangeStart(e.target.value)}
+                  className="w-16 px-2 py-1 text-xs bg-white border border-slate-200 rounded-md text-slate-900 placeholder:text-slate-400"
+                />
+                <span className="text-xs text-slate-400">–</span>
+                <input
+                  type="number"
+                  min={1}
+                  placeholder="To"
+                  value={pageRangeEnd}
+                  onChange={(e) => setPageRangeEnd(e.target.value)}
+                  className="w-16 px-2 py-1 text-xs bg-white border border-slate-200 rounded-md text-slate-900 placeholder:text-slate-400"
+                />
               </div>
             </div>
           </div>
@@ -1547,6 +1690,17 @@ export default function PdfExtractorPage() {
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
+                {failedChunkQueue.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleRetryFailedChunks}
+                    disabled={isExtracting}
+                    className="px-3 py-2 bg-amber-50 border border-amber-200 hover:bg-amber-100 text-amber-800 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                  >
+                    <RefreshCw size={13} />
+                    Retry Failed Pages ({failedChunkQueue.length})
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setShowWarmupModal(true)}

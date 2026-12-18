@@ -20,10 +20,9 @@ export interface AvailableModelOption {
 }
 
 const FALLBACK_OPTIONS: AvailableModelOption[] = [
-  { id: 'gemini-3-flash-preview', label: 'Gemini 3 Flash Preview (Recommended)' },
   { id: 'gemini-flash-latest', label: 'Gemini Flash Latest (Stable quota)' },
-  { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro (Deep accuracy)' },
   { id: 'gemini-flash-lite-latest', label: 'Gemini Flash Lite Latest (High RPM)' },
+  { id: 'gemini-3-flash-preview', label: 'Gemini 3 Flash Preview (OCR)' },
 ];
 
 async function fetchModelsWithKey(apiKey?: string) {

@@ -17,7 +17,6 @@ export const DEFAULT_GEMINI_MODELS = [
   'gemini-flash-latest',
   'gemini-flash-lite-latest',
   'gemini-3-flash-preview',
-  'gemini-2.5-pro',
 ];
 
 export function buildThinkingConfigForModel(
