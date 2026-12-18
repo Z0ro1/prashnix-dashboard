@@ -8,7 +8,6 @@ import {
   Info,
   X,
   Trash2,
-  Sparkles,
 } from 'lucide-react';
 
 export type DialogType = 'success' | 'error' | 'warning' | 'danger' | 'info';
@@ -70,7 +69,7 @@ export function FeedbackProvider({ children }: { children: React.ReactNode }) {
         title,
         message,
         type,
-        confirmText: 'Got It',
+        confirmText: 'Done',
         cancelText: undefined,
       });
     },
@@ -111,37 +110,29 @@ export function FeedbackProvider({ children }: { children: React.ReactNode }) {
           return (
             <div
               key={t.id}
-              className={`pointer-events-auto p-4 rounded-2xl shadow-xl border flex items-start gap-3 transition-all duration-300 animate-in slide-in-from-top-3 fade-in bg-white ${
-                isSuccess
-                  ? 'border-emerald-200 text-emerald-950'
-                  : isError
-                  ? 'border-red-200 text-red-950'
-                  : isWarning
-                  ? 'border-amber-200 text-amber-950'
-                  : 'border-indigo-200 text-indigo-950'
-              }`}
+              className="pointer-events-auto p-3.5 rounded-xl shadow-lg border border-slate-200 flex items-start gap-3 transition-all duration-300 animate-in slide-in-from-top-3 fade-in bg-white"
             >
               <div
-                className={`p-2 rounded-xl shrink-0 ${
+                className={`p-1.5 rounded-lg shrink-0 ${
                   isSuccess
-                    ? 'bg-emerald-100 text-emerald-700'
+                    ? 'bg-emerald-50 text-emerald-700'
                     : isError
-                    ? 'bg-red-100 text-red-700'
+                    ? 'bg-rose-50 text-rose-700'
                     : isWarning
-                    ? 'bg-amber-100 text-amber-700'
-                    : 'bg-indigo-100 text-indigo-700'
+                    ? 'bg-amber-50 text-amber-700'
+                    : 'bg-slate-100 text-slate-700'
                 }`}
               >
-                {isSuccess && <CheckCircle2 size={18} />}
-                {isError && <AlertCircle size={18} />}
-                {isWarning && <AlertTriangle size={18} />}
-                {!isSuccess && !isError && !isWarning && <Info size={18} />}
+                {isSuccess && <CheckCircle2 size={16} />}
+                {isError && <AlertCircle size={16} />}
+                {isWarning && <AlertTriangle size={16} />}
+                {!isSuccess && !isError && !isWarning && <Info size={16} />}
               </div>
 
               <div className="flex-1 min-w-0 pt-0.5">
-                <div className="font-bold text-sm text-gray-900 leading-snug">{t.title}</div>
+                <div className="font-semibold text-xs text-slate-900 leading-snug">{t.title}</div>
                 {t.message && (
-                  <div className="text-xs text-gray-500 mt-0.5 leading-relaxed break-words">
+                  <div className="text-xs text-slate-500 mt-0.5 leading-relaxed break-words">
                     {t.message}
                   </div>
                 )}
@@ -149,9 +140,9 @@ export function FeedbackProvider({ children }: { children: React.ReactNode }) {
 
               <button
                 onClick={() => removeToast(t.id)}
-                className="text-gray-400 hover:text-gray-600 p-1 rounded-lg transition-colors shrink-0"
+                className="text-slate-400 hover:text-slate-600 p-1 rounded-lg transition-colors shrink-0"
               >
-                <X size={15} />
+                <X size={14} />
               </button>
             </div>
           );
@@ -160,54 +151,54 @@ export function FeedbackProvider({ children }: { children: React.ReactNode }) {
 
       {/* --- PROPER CUSTOM MODAL DIALOG (Replaces window.confirm & alert) --- */}
       {dialog && (
-        <div className="fixed inset-0 z-[10000] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in duration-200">
-          <div className="bg-white rounded-3xl shadow-2xl max-w-md w-full overflow-hidden border border-gray-100 animate-in zoom-in-95 duration-200">
-            <div className="p-6 text-center flex flex-col items-center">
-              {/* Animated Top Icon Circle */}
+        <div className="fixed inset-0 z-[10000] flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-xs animate-in fade-in duration-150">
+          <div className="bg-white rounded-xl shadow-xl max-w-md w-full overflow-hidden border border-slate-200 animate-in zoom-in-95 duration-150">
+            <div className="p-5 flex items-start gap-3.5 text-left">
               <div
-                className={`w-14 h-14 rounded-2xl flex items-center justify-center mb-4 shadow-sm ${
+                className={`w-9 h-9 rounded-lg border flex items-center justify-center shrink-0 mt-0.5 ${
                   dialog.isDestructive || dialog.type === 'danger' || dialog.type === 'error'
-                    ? 'bg-red-100 text-red-600 ring-8 ring-red-50'
+                    ? 'bg-rose-50 border-rose-200 text-rose-600'
                     : dialog.type === 'success'
-                    ? 'bg-emerald-100 text-emerald-600 ring-8 ring-emerald-50'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
                     : dialog.type === 'warning'
-                    ? 'bg-amber-100 text-amber-600 ring-8 ring-amber-50'
-                    : 'bg-indigo-100 text-indigo-600 ring-8 ring-indigo-50'
+                    ? 'bg-amber-50 border-amber-200 text-amber-700'
+                    : 'bg-slate-100 border-slate-200 text-slate-700'
                 }`}
               >
                 {dialog.isDestructive || dialog.type === 'danger' || dialog.type === 'error' ? (
-                  <Trash2 size={26} />
+                  <Trash2 size={18} />
                 ) : dialog.type === 'success' ? (
-                  <Sparkles size={26} />
+                  <CheckCircle2 size={18} />
                 ) : dialog.type === 'warning' ? (
-                  <AlertTriangle size={26} />
+                  <AlertTriangle size={18} />
                 ) : (
-                  <Info size={26} />
+                  <Info size={18} />
                 )}
               </div>
 
-              {/* Title & Body */}
-              <h3 className="text-xl font-extrabold text-gray-900 tracking-tight">
-                {dialog.title}
-              </h3>
+              <div className="flex-1 min-w-0">
+                <h3 className="text-base font-semibold text-slate-900 leading-snug">
+                  {dialog.title}
+                </h3>
 
-              <div className="mt-2 text-sm text-gray-600 leading-relaxed max-h-60 overflow-y-auto px-1">
-                {typeof dialog.message === 'string' ? (
-                  <p className="whitespace-pre-line">{dialog.message}</p>
-                ) : (
-                  dialog.message
-                )}
+                <div className="mt-1.5 text-xs text-slate-600 leading-relaxed max-h-72 overflow-y-auto">
+                  {typeof dialog.message === 'string' ? (
+                    <p className="whitespace-pre-line">{dialog.message}</p>
+                  ) : (
+                    dialog.message
+                  )}
+                </div>
               </div>
             </div>
 
             {/* Action Buttons */}
-            <div className="px-6 py-4 bg-gray-50/80 border-t border-gray-100 flex items-center justify-end gap-3">
+            <div className="px-5 py-3.5 bg-slate-50/80 border-t border-slate-200 flex items-center justify-end gap-2.5">
               {dialog.cancelText !== undefined && (
                 <button
                   type="button"
                   onClick={handleCancel}
                   disabled={dialogLoading}
-                  className="px-5 py-2.5 rounded-xl text-sm font-semibold text-gray-700 bg-white border border-gray-200 hover:bg-gray-100 transition-colors shadow-sm"
+                  className="px-4 py-2 rounded-lg text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 transition-colors"
                 >
                   {dialog.cancelText || 'Cancel'}
                 </button>
@@ -217,12 +208,10 @@ export function FeedbackProvider({ children }: { children: React.ReactNode }) {
                 type="button"
                 onClick={handleConfirm}
                 disabled={dialogLoading}
-                className={`px-6 py-2.5 rounded-xl text-sm font-bold text-white transition-all shadow-md ${
+                className={`px-4 py-2 rounded-lg text-xs font-medium text-white transition-colors disabled:opacity-50 ${
                   dialog.isDestructive || dialog.type === 'danger' || dialog.type === 'error'
-                    ? 'bg-red-600 hover:bg-red-700 shadow-red-200'
-                    : dialog.type === 'success'
-                    ? 'bg-emerald-600 hover:bg-emerald-700 shadow-emerald-200'
-                    : 'bg-indigo-600 hover:bg-indigo-700 shadow-indigo-200'
+                    ? 'bg-rose-600 hover:bg-rose-700'
+                    : 'bg-slate-900 hover:bg-slate-800'
                 }`}
               >
                 {dialogLoading ? 'Processing...' : dialog.confirmText || 'Confirm'}
