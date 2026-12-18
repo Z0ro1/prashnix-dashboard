@@ -413,6 +413,7 @@ export default function PdfExtractorPage() {
 
         const chunkQueue: ClientPdfChunk[] = [...chunks];
         let processedForFile = 0;
+        const chunkRetryMap = new Map<string, number>();
 
         while (chunkQueue.length > 0) {
           const chunk = chunkQueue.shift()!;
@@ -488,6 +489,28 @@ export default function PdfExtractorPage() {
             }
 
             if (!parsedRes.ok || !parsedRes.data) {
+              const errMsg = parsedRes.errorMessage || '';
+              const isTransientCapacity =
+                parsedRes.status === 503 ||
+                parsedRes.status === 429 ||
+                /high demand|overloaded|unavailable|rate limit|quota/i.test(errMsg);
+              const chunkKey = `${chunk.startPage}-${chunk.endPage}`;
+              const prevRetries = chunkRetryMap.get(chunkKey) || 0;
+
+              if (isTransientCapacity && prevRetries < 2) {
+                const nextRetry = prevRetries + 1;
+                chunkRetryMap.set(chunkKey, nextRetry);
+                const waitSec = nextRetry * 6;
+                addPipelineLog(
+                  `[${chunkLabel}] Gemini busy — waiting ${waitSec}s before retry ${nextRetry}/2...`,
+                  'warn'
+                );
+                setProcessingStatus(`[${chunkLabel}] Gemini busy — retrying in ${waitSec}s (${nextRetry}/2)...`);
+                await new Promise((r) => setTimeout(r, waitSec * 1000));
+                chunkQueue.unshift(chunk);
+                continue;
+              }
+
               if (
                 isTimeoutOrHeavyError(parsedRes.status, parsedRes.errorMessage) &&
                 (await attemptSplitAndRequeue(`HTTP ${parsedRes.status}`))

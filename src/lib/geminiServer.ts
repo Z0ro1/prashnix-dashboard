@@ -228,17 +228,24 @@ export async function callGeminiGenerate({
       let useThinking = Boolean(buildThinkingConfigForModel(modelName));
       let res = await attemptRequest(useSchema, useThinking);
 
-      // Retry once with short backoff if 429 rate limited
-      if (res.status === 429) {
-        hitRateLimit = true;
-        const retryHeader = res.headers.get('retry-after');
-        const waitSec = retryHeader ? Math.min(8, Math.max(1, parseInt(retryHeader, 10) || 2)) : 3;
-        retryAfterSeconds = waitSec;
-        if (deadlineAt - Date.now() > waitSec * 1000 + 12_000) {
-          await sleep(waitSec * 1000);
-          res = await attemptRequest(useSchema, useThinking);
+      // Retry with backoff on 429 rate-limit or 502/503 high-demand spikes
+      let transientAttempt = 0;
+      while ((res.status === 429 || res.status === 502 || res.status === 503) && transientAttempt < 2) {
+        transientAttempt += 1;
+        if (res.status === 429) {
+          hitRateLimit = true;
         }
-      } else if (res.status === 400 && (useThinking || useSchema)) {
+        const retryHeader = res.headers.get('retry-after');
+        const baseWait = retryHeader ? Math.min(10, Math.max(2, parseInt(retryHeader, 10) || 3)) : 2.5 * transientAttempt;
+        retryAfterSeconds = Math.ceil(baseWait);
+        if (deadlineAt - Date.now() <= baseWait * 1000 + 15_000) {
+          break;
+        }
+        await sleep(baseWait * 1000);
+        res = await attemptRequest(useSchema, useThinking);
+      }
+
+      if (res.status === 400 && (useThinking || useSchema)) {
         if (useThinking) {
           useThinking = false;
           res = await attemptRequest(useSchema, false);
@@ -299,6 +306,8 @@ export async function callGeminiGenerate({
   } else if (hitRateLimit) {
     err.statusCode = 429;
     err.retryAfterSeconds = retryAfterSeconds;
+  } else if (/high demand|overloaded|unavailable/i.test(lastErr)) {
+    err.statusCode = 503;
   }
   throw err;
 }

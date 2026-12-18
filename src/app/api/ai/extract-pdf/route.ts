@@ -348,7 +348,7 @@ export async function POST(req: NextRequest) {
   } catch (err: unknown) {
     const e = err as Error & { statusCode?: number; retryAfterSeconds?: number };
     console.error('PDF Extraction Error:', e);
-    const status = e.statusCode === 429 ? 429 : e.statusCode === 504 ? 504 : 500;
+    const status = e.statusCode === 429 ? 429 : e.statusCode === 503 ? 503 : e.statusCode === 504 ? 504 : 500;
     return NextResponse.json(
       {
         error: e.message || 'Internal server error while extracting PDF.',
