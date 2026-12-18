@@ -14,10 +14,10 @@ export interface GeminiExecutionResult {
 
 /** Canonical ordered candidate list of valid Gemini API model IDs (no deprecated/fictional IDs). */
 export const DEFAULT_GEMINI_MODELS = [
-  'gemini-3-flash-preview',
   'gemini-flash-latest',
-  'gemini-2.5-pro',
   'gemini-flash-lite-latest',
+  'gemini-3-flash-preview',
+  'gemini-2.5-pro',
 ];
 
 export function buildThinkingConfigForModel(
@@ -25,13 +25,16 @@ export function buildThinkingConfigForModel(
 ): Record<string, unknown> | undefined {
   const m = (modelName || '').trim().toLowerCase();
   if (m.includes('gemini-3')) {
-    return { thinkingLevel: 'LOW' };
+    return { thinkingLevel: 'MINIMAL' };
   }
   if (m.includes('2.5-pro')) {
-    return { thinkingBudget: 1024 };
-  }
-  if (m.includes('2.5-flash') || m === 'gemini-flash-latest') {
     return { thinkingBudget: 512 };
+  }
+  if (m.includes('2.5-flash') && !m.includes('lite')) {
+    return { thinkingBudget: 0 };
+  }
+  if (m === 'gemini-flash-latest') {
+    return { thinkingBudget: 0 };
   }
   return undefined;
 }
@@ -147,8 +150,8 @@ export async function callGeminiGenerate({
   pdfBase64,
   responseSchema,
   temperature = 0.1,
-  perAttemptTimeoutMs = 80_000,
-  totalBudgetMs = 150_000,
+  perAttemptTimeoutMs = 45_000,
+  totalBudgetMs = 135_000,
 }: {
   apiKey: string;
   requestedModel?: string;
@@ -290,8 +293,11 @@ export async function callGeminiGenerate({
       if (isAbort) {
         timedOut = true;
         lastErr = `Model "${modelName}" timed out on dense PDF slice.`;
-        // If requested model already spent the timeout budget, return fast so client can auto-split into 1-page slices
-        break;
+        // Try next faster fallback model if enough budget remains
+        if (deadlineAt - Date.now() < 20_000) {
+          break;
+        }
+        continue;
       }
       lastErr = err instanceof Error ? err.message : 'Network error calling Gemini API';
     }
