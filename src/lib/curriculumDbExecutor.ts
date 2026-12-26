@@ -36,20 +36,31 @@ export interface StagedRowForCommit {
  */
 export async function fetchAllQuestionsPaginated<T = DbQuestionRecord>(): Promise<T[]> {
   const allRows: T[] = [];
+  const seenIds = new Set<string>();
   const pageSize = 1000;
   let offset = 0;
 
   while (true) {
+    // Secondary `.order('id')` tie-breaker prevents duplicate/skipped rows across 1,000-row
+    // PostgREST boundaries when bulk inserts share the exact same `created_at` timestamp.
     const { data, error } = await supabase
       .from('questions')
       .select('*')
       .order('created_at', { ascending: true })
+      .order('id', { ascending: true })
       .range(offset, offset + pageSize - 1);
 
     if (error) throw error;
     if (!data || data.length === 0) break;
 
-    allRows.push(...(data as T[]));
+    for (const row of data) {
+      const rid = (row as { id?: string }).id;
+      if (rid) {
+        if (seenIds.has(rid)) continue;
+        seenIds.add(rid);
+      }
+      allRows.push(row as T);
+    }
     if (data.length < pageSize) break;
     offset += pageSize;
   }

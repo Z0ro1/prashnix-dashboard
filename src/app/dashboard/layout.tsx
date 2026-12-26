@@ -30,39 +30,33 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   }, [pathname]);
 
   useEffect(() => {
+    let active = true;
     async function checkAuth() {
-      const isStaticAuth = typeof window !== 'undefined' && localStorage.getItem('streak_admin_auth') === 'true';
-      if (isStaticAuth) {
+      try {
+        const res = await fetch('/api/auth/session', { cache: 'no-store' });
+        if (!active) return;
+        if (!res.ok) {
+          router.replace('/');
+          return;
+        }
         setLoading(false);
-        return;
-      }
-
-      const { data: { session } } = await supabase.auth.getSession();
-      if (!session) {
-        router.push('/');
-      } else {
-        setLoading(false);
+      } catch {
+        if (active) router.replace('/');
       }
     }
     checkAuth();
-
-    // Listen for auth state changes (e.g., token expiry)
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
-      const isStaticAuth = typeof window !== 'undefined' && localStorage.getItem('streak_admin_auth') === 'true';
-      if (!session && !isStaticAuth) {
-        router.push('/');
-      }
-    });
-
-    return () => subscription.unsubscribe();
+    return () => {
+      active = false;
+    };
   }, [router]);
 
   const handleSignOut = async () => {
     if (typeof window !== 'undefined') {
       localStorage.removeItem('streak_admin_auth');
     }
+    await fetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
     await supabase.auth.signOut().catch(() => {});
-    router.push('/');
+    router.replace('/');
   };
 
   if (loading) return (

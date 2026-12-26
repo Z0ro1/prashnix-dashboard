@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { DEFAULT_GEMINI_MODELS } from '@/lib/geminiServer';
+import { requireAdminApiAuth } from '@/lib/adminAuth';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -109,11 +110,15 @@ async function fetchModelsWithKey(apiKey?: string) {
   }
 }
 
-export async function GET() {
+export async function GET(req: NextRequest) {
+  const unauthorized = await requireAdminApiAuth(req);
+  if (unauthorized) return unauthorized;
   return fetchModelsWithKey();
 }
 
 export async function POST(req: NextRequest) {
+  const unauthorized = await requireAdminApiAuth(req);
+  if (unauthorized) return unauthorized;
   try {
     const body = (await req.json().catch(() => ({}))) as { apiKey?: string };
     return fetchModelsWithKey(body.apiKey);

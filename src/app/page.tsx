@@ -20,35 +20,25 @@ export default function LoginPage() {
     try {
       const normalizedEmail = email.trim().toLowerCase();
 
-      // 1. Server-side verified admin authentication (credentials never leaked to browser)
+      // Server-verified admin authentication (HttpOnly signed session cookie; never relies on localStorage)
       const res = await fetch('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: normalizedEmail, password }),
       });
 
-      if (res.ok) {
-        localStorage.setItem('streak_admin_auth', 'true');
-        router.push('/dashboard');
-        return;
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        throw new Error(data.error || 'Invalid login credentials');
       }
 
-      // 2. Fallback: Supabase Auth if configured
-      const { data, error: authError } = await supabase.auth.signInWithPassword({
-        email: normalizedEmail,
-        password,
-      });
+      // Also establish Supabase client session when credentials match a Supabase Auth account (non-fatal if using ADMIN_PASSWORD)
+      await supabase.auth
+        .signInWithPassword({ email: normalizedEmail, password })
+        .catch(() => {});
 
-      if (authError) {
-        throw new Error('Invalid login credentials');
-      }
-
-      if (!data.session) {
-        throw new Error('Login failed — no session returned.');
-      }
-
-      localStorage.setItem('streak_admin_auth', 'true');
       router.push('/dashboard');
+      return;
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'An error occurred during login';
       setError(message);

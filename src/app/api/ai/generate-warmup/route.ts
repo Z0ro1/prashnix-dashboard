@@ -10,6 +10,7 @@ import {
 } from '@/lib/curriculumAi';
 import { callGeminiGenerate, locateQuestionsList, parseAiJson } from '@/lib/geminiServer';
 import { generateUnique6DigitIds } from '@/lib/idUtils';
+import { requireAdminApiAuth } from '@/lib/adminAuth';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -53,6 +54,8 @@ const WARMUP_SCHEMA: Record<string, unknown> = {
 };
 
 export async function POST(req: NextRequest) {
+  const unauthorized = await requireAdminApiAuth(req);
+  if (unauthorized) return unauthorized;
   try {
     const body = (await req.json()) as {
       apiKey?: string;

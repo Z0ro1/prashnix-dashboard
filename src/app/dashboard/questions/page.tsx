@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { useFeedback } from '@/components/FeedbackDialog';
 import { generateUnique6DigitId, isValid6DigitId } from '@/lib/idUtils';
+import { fetchAllQuestionsPaginated } from '@/lib/curriculumDbExecutor';
 import {
   DIFFICULTY_RUBRIC,
   DifficultyLevel,
@@ -60,6 +61,7 @@ function normalizeText(text: string): string {
 export default function QuestionBankPage() {
   const { toast, confirm } = useFeedback();
   const [questions, setQuestions] = useState<QuestionItem[]>([]);
+  const [totalQuestionsCount, setTotalQuestionsCount] = useState<number>(0);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -79,13 +81,17 @@ export default function QuestionBankPage() {
   const fetchQuestions = async () => {
     setLoading(true);
     try {
-      const { data, error } = await supabase
-        .from('questions')
-        .select('*')
-        .order('created_at', { ascending: false });
+      const [countRes, allRows] = await Promise.all([
+        supabase.from('questions').select('id', { count: 'exact', head: true }),
+        fetchAllQuestionsPaginated<QuestionItem>(),
+      ]);
 
-      if (error) throw error;
-      setQuestions(data || []);
+      if (countRes.error) throw countRes.error;
+      const ordered = [...allRows].sort(
+        (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+      );
+      setQuestions(ordered);
+      setTotalQuestionsCount(typeof countRes.count === 'number' ? countRes.count : ordered.length);
     } catch (err: unknown) {
       console.error('Error fetching questions:', err instanceof Error ? err.message : err);
     } finally {
@@ -106,6 +112,7 @@ export default function QuestionBankPage() {
           const { error } = await supabase.from('questions').delete().eq('id', id);
           if (error) throw error;
           setQuestions((prev) => prev.filter((q) => q.id !== id));
+          setTotalQuestionsCount((prev) => Math.max(0, prev - 1));
           toast('success', 'Question Deleted', 'The question has been removed from the database.');
         } catch (err: unknown) {
           toast('error', 'Delete Failed', err instanceof Error ? err.message : 'Unknown error');
@@ -452,11 +459,18 @@ ${explanationPart}`;
         <div>
           <h1 className="text-2xl font-medium text-slate-900 tracking-tight">Question repository</h1>
           <p className="text-sm text-slate-500 mt-1">
-            Search by ID or text, review choices and explanations, or audit duplicate entries across {questions.length} questions.
+            Search by ID or text, review choices and explanations, or audit duplicate entries across {(totalQuestionsCount || questions.length).toLocaleString()} questions.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          <div className="px-3 py-1.5 rounded-lg bg-slate-100 border border-slate-200 text-xs font-medium text-slate-800 inline-flex items-center gap-1.5 tabular-nums">
+            <HelpCircle size={13} className="text-slate-500" />
+            <span>Total:</span>
+            <span className="font-semibold text-slate-900 font-mono">
+              {loading && totalQuestionsCount === 0 ? '...' : (totalQuestionsCount || questions.length).toLocaleString()}
+            </span>
+          </div>
           {legacyIdsCount > 0 && (
             <button
               onClick={handleFixLegacyIds}

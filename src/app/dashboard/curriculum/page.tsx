@@ -617,6 +617,38 @@ export default function CurriculumBuilderPage() {
     }
   };
 
+  const handleToggleNodeCompleteStatus = async (node: NodeItem) => {
+    const dbIsComplete = (node.node_type || '').trim().toLowerCase() === 'complete';
+    const nextType = dbIsComplete ? 'incomplete' : 'complete';
+    setActionLoading(true);
+    try {
+      const { error } = await supabase
+        .from('nodes')
+        .update({ node_type: nextType })
+        .eq('id', node.id);
+      if (error) throw error;
+
+      setNodes((prev) =>
+        prev.map((n) => (n.id === node.id ? { ...n, node_type: nextType } : n))
+      );
+      if (selection?.type === 'node' && selection.item.id === node.id) {
+        setSelection({ type: 'node', item: { ...selection.item, node_type: nextType } });
+        setEditForm((prev: Record<string, unknown>) => ({ ...prev, node_type: nextType }));
+      }
+      toast(
+        'success',
+        nextType === 'complete' ? 'Node Marked Complete (Live)' : 'Node Marked Incomplete (Hidden)',
+        nextType === 'complete'
+          ? `"${node.title}" is now visible to app users.`
+          : `"${node.title}" is now hidden from app users.`
+      );
+    } catch (err: unknown) {
+      toast('error', 'Status Update Failed', formatErrorMessage(err, 'Unknown error'));
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
   // Delete Unit/Node/Lesson
   const handleDelete = (table: string, id: string) => {
     confirm({
@@ -2329,8 +2361,11 @@ Do you want to proceed?`,
         nodeStatusFilter === 'all'
           ? unitNodes
           : unitNodes.filter((n) => {
+              const dbIsComplete = (n.node_type || '').trim().toLowerCase() === 'complete';
               const summary = healthAudit.nodeAudits[n.id];
-              return summary ? summary.status === nodeStatusFilter : true;
+              if (summary?.status === 'special') return false;
+              const effectiveStatus = dbIsComplete || summary?.status === 'complete' ? 'complete' : 'incomplete';
+              return effectiveStatus === nodeStatusFilter;
             });
 
       if (nodeStatusFilter !== 'all' && statusMatchingNodes.length === 0) {
@@ -2806,7 +2841,7 @@ Do you want to proceed?`,
                 }`}
               >
                 <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
-                Staging ({healthAudit.incompleteNodesCount})
+                Hidden ({healthAudit.incompleteNodesCount})
               </button>
             </div>
           </div>
@@ -2923,7 +2958,11 @@ Do you want to proceed?`,
                           unitNodes
                             .filter((node) => {
                               if (nodeStatusFilter === 'all') return true;
-                              return healthAudit.nodeAudits[node.id]?.status === nodeStatusFilter;
+                              const dbIsComplete = (node.node_type || '').trim().toLowerCase() === 'complete';
+                              const summary = healthAudit.nodeAudits[node.id];
+                              if (summary?.status === 'special') return false;
+                              const effectiveStatus = dbIsComplete || summary?.status === 'complete' ? 'complete' : 'incomplete';
+                              return effectiveStatus === nodeStatusFilter;
                             })
                             .map((node) => {
                             const isSelectedNode =
@@ -2931,8 +2970,10 @@ Do you want to proceed?`,
                             const nodeLessons = lessons.filter((l) => l.node_id === node.id);
                             const isExpandedNode = expandedNodes.has(node.id);
                             const auditSummary = healthAudit.nodeAudits[node.id];
-                            const isCompleteNode = auditSummary?.status === 'complete';
-                            const isIncompleteNode = auditSummary?.status === 'incomplete';
+                            const dbIsComplete = (node.node_type || '').trim().toLowerCase() === 'complete';
+                            const isSpecialNode = auditSummary?.status === 'special';
+                            const isCompleteNode = !isSpecialNode && (dbIsComplete || auditSummary?.status === 'complete');
+                            const isIncompleteNode = !isSpecialNode && !isCompleteNode;
                             const nodeQTotal = curriculumCounts.byNode.get(node.id) || 0;
                             const explicitNodeLocked = isRecordLocked(node.is_locked);
                             const effectiveLocked = unitLocked || explicitNodeLocked;
@@ -2995,21 +3036,27 @@ Do you want to proceed?`,
                                     </span>
                                   </div>
                                   <div className="flex items-center gap-1 shrink-0">
-                                    {isCompleteNode && (
-                                      <span
-                                        className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200"
-                                        title="Complete Multi-Subject Node (5/5 lessons • 125 Qs — Visible in app)"
+                                    {!isSpecialNode && (
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          handleToggleNodeCompleteStatus(node);
+                                        }}
+                                        disabled={actionLoading}
+                                        className={`text-[10px] px-1.5 py-0.5 rounded border transition-colors ${
+                                          isCompleteNode
+                                            ? 'font-medium bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                                            : 'font-mono bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
+                                        }`}
+                                        title={
+                                          isCompleteNode
+                                            ? `Complete (${nodeQTotal}/125 Qs) — Live in app. Click to mark Incomplete.`
+                                            : `Incomplete (${nodeQTotal}/125 Qs) — Hidden from app. Click to mark Complete.`
+                                        }
                                       >
-                                        Live
-                                      </span>
-                                    )}
-                                    {isIncompleteNode && (
-                                      <span
-                                        className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200"
-                                        title={`Staging Incomplete Node (${nodeQTotal}/125 Qs — Hidden from app users until 5×25 complete)`}
-                                      >
-                                        {nodeQTotal}/125
-                                      </span>
+                                        {isCompleteNode ? 'Live' : `${nodeQTotal}/125`}
+                                      </button>
                                     )}
                                     <span
                                       className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${
@@ -3416,7 +3463,8 @@ Do you want to proceed?`,
                   const unitLocked = isRecordLocked(parentUnit?.is_locked);
                   const effectiveLocked = explicitLocked || unitLocked;
                   const summary = healthAudit.nodeAudits[selection.item.id];
-                  const isComp = summary?.status === 'complete';
+                  const dbIsComplete = (liveNode.node_type || '').trim().toLowerCase() === 'complete';
+                  const isComp = dbIsComplete || summary?.status === 'complete';
                   return (
                   <div className="grid grid-cols-2 gap-5 mb-6">
                     <div
@@ -3440,37 +3488,53 @@ Do you want to proceed?`,
                           <div className="font-medium text-slate-900">
                             {isComp
                               ? 'Live to App Users (Complete Node)'
-                              : 'Hidden from App Users (Incomplete Staging Node)'}
+                              : 'Hidden from App Users (Incomplete Node)'}
                             {effectiveLocked
                               ? explicitLocked
-                                ? ' • Locked by Admin'
-                                : ` • Protected by Locked Unit "${parentUnit?.title}"`
+                                ? ' • Locked'
+                                : ` • Protected by "${parentUnit?.title}"`
                               : ''}
                           </div>
                           <div className="text-[11px] text-slate-500 mt-0.5">
                             {effectiveLocked
-                              ? 'Audit & Auto-Pack and PDF Auto-Fit cannot change this node. Manual editing of title, lessons, and questions remains available.'
+                              ? 'Audit & Auto-Pack and PDF Auto-Fit cannot modify this node. Manual edits stay enabled.'
                               : isComp
-                              ? 'Complete 5×25 nodes are automatically preserved during Audit & Auto-Pack, while manual edits stay fully enabled.'
-                              : 'Visible in Admin Dashboard only until all 5 slots reach 25 matching questions and promote to Complete.'}
+                              ? 'Shown in the Prashnix app. Click "Mark incomplete" anytime to hide it.'
+                              : 'Hidden from app users. Auto-promotes at 5×25 valid Qs, or click "Mark complete".'}
                           </div>
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => handleToggleNodeLock(liveNode)}
-                        disabled={actionLoading}
-                        className={`shrink-0 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
-                          explicitLocked
-                            ? 'bg-white border-slate-300 text-slate-800 hover:bg-slate-100'
-                            : 'bg-slate-900 border-slate-900 text-white hover:bg-slate-800'
-                        }`}
-                      >
-                        {explicitLocked ? 'Unlock node' : 'Lock node'}
-                      </button>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {summary?.status !== 'special' && (
+                          <button
+                            type="button"
+                            onClick={() => handleToggleNodeCompleteStatus(liveNode)}
+                            disabled={actionLoading}
+                            className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                              dbIsComplete
+                                ? 'bg-white border-amber-300 text-amber-800 hover:bg-amber-50'
+                                : 'bg-emerald-600 border-emerald-600 text-white hover:bg-emerald-700'
+                            }`}
+                          >
+                            {dbIsComplete ? 'Mark incomplete' : 'Mark complete'}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleToggleNodeLock(liveNode)}
+                          disabled={actionLoading}
+                          className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                            explicitLocked
+                              ? 'bg-white border-slate-300 text-slate-800 hover:bg-slate-100'
+                              : 'bg-slate-900 border-slate-900 text-white hover:bg-slate-800'
+                          }`}
+                        >
+                          {explicitLocked ? 'Unlock' : 'Lock'}
+                        </button>
+                      </div>
                     </div>
 
-                    <div>
+                    <div className="col-span-2">
                       <label className="block text-xs font-medium text-slate-700 mb-1.5">
                         Node Type
                       </label>
@@ -3481,29 +3545,12 @@ Do you want to proceed?`,
                         }
                         className="w-full border border-slate-200 rounded-lg px-3 py-2 bg-white text-slate-900 text-xs focus:border-slate-400 outline-none"
                       >
-                        <option value="complete">Complete Node (5×25 Multi-Subject)</option>
-                        <option value="incomplete">Incomplete Node (In Progress)</option>
+                        <option value="complete">Complete Node (Live in App)</option>
+                        <option value="incomplete">Incomplete Node (Hidden)</option>
                         <option value="learning">Learning (Standard)</option>
                         <option value="reward">Reward Chest</option>
                         <option value="boss">Boss Challenge</option>
                         <option value="milestone">Milestone Exam</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                        Animation Preset
-                      </label>
-                      <select
-                        value={editForm.animation_preset || 'heartbeat'}
-                        onChange={(e) =>
-                          setEditForm({ ...editForm, animation_preset: e.target.value })
-                        }
-                        className="w-full border border-slate-200 rounded-lg px-3 py-2 bg-white text-slate-900 text-xs focus:border-slate-400 outline-none"
-                      >
-                        <option value="heartbeat">Heartbeat</option>
-                        <option value="bounce">Bounce</option>
-                        <option value="glow">Glow</option>
-                        <option value="float">Float</option>
                       </select>
                     </div>
                     <div className="col-span-2">
@@ -4992,41 +5039,22 @@ Do you want to proceed?`,
               )}
 
               {activeModal === 'node' && (
-                <div className="grid grid-cols-2 gap-4">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                      Node Type
-                    </label>
-                    <select
-                      value={addForm.node_type}
-                      onChange={(e) => setAddForm({ ...addForm, node_type: e.target.value })}
-                      className="w-full border border-slate-200 rounded-lg px-3 py-2 text-xs bg-white text-slate-900"
-                    >
-                      <option value="incomplete">Incomplete (In Progress)</option>
-                      <option value="complete">Complete (5×25 Multi-Subject)</option>
-                      <option value="learning">Learning (Standard)</option>
-                      <option value="reward">Reward Chest</option>
-                      <option value="boss">Boss Challenge</option>
-                      <option value="milestone">Milestone Exam</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                      Animation
-                    </label>
-                    <select
-                      value={addForm.animation_preset}
-                      onChange={(e) =>
-                        setAddForm({ ...addForm, animation_preset: e.target.value })
-                      }
-                      className="w-full border border-slate-200 rounded-lg px-3 py-2 text-xs bg-white text-slate-900"
-                    >
-                      <option value="heartbeat">Heartbeat</option>
-                      <option value="bounce">Bounce</option>
-                      <option value="glow">Glow</option>
-                      <option value="float">Float</option>
-                    </select>
-                  </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                    Node Type
+                  </label>
+                  <select
+                    value={addForm.node_type}
+                    onChange={(e) => setAddForm({ ...addForm, node_type: e.target.value })}
+                    className="w-full border border-slate-200 rounded-lg px-3 py-2 text-xs bg-white text-slate-900"
+                  >
+                    <option value="incomplete">Incomplete (Hidden)</option>
+                    <option value="complete">Complete (Live in App)</option>
+                    <option value="learning">Learning (Standard)</option>
+                    <option value="reward">Reward Chest</option>
+                    <option value="boss">Boss Challenge</option>
+                    <option value="milestone">Milestone Exam</option>
+                  </select>
                 </div>
               )}
 
