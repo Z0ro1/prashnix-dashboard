@@ -2,7 +2,7 @@
 import { useEffect, useState } from 'react';
 import { useRouter, usePathname } from 'next/navigation';
 import { supabase } from '@/lib/supabase';
-import { LogOut, LayoutDashboard, Users, HelpCircle, Trophy, BookOpen, Sparkles, FileText, Calendar, MessageSquare, Flag } from 'lucide-react';
+import { LogOut, LayoutDashboard, Users, HelpCircle, Trophy, BookOpen, Sparkles, FileText, Calendar, MessageSquare, Flag, ShieldCheck } from 'lucide-react';
 import Link from 'next/link';
 import { FeedbackProvider } from '@/components/FeedbackDialog';
 
@@ -121,7 +121,18 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
             })}
           </nav>
 
-          <div className="p-4 border-t border-slate-800 shrink-0">
+          <div className="p-4 border-t border-slate-800 shrink-0 space-y-1">
+            <Link
+              href="/dashboard/account"
+              className={`flex items-center gap-2.5 text-xs transition-colors duration-150 ease-out w-full px-3 py-2 rounded-lg ${
+                pathname === '/dashboard/account'
+                  ? 'bg-slate-800 text-white font-medium'
+                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'
+              }`}
+            >
+              <ShieldCheck size={15} />
+              <span>Account &amp; security</span>
+            </Link>
             <button
               onClick={handleSignOut}
               className="flex items-center gap-2.5 text-xs text-slate-400 hover:text-slate-200 transition-colors duration-150 ease-out w-full px-3 py-2 rounded-lg hover:bg-slate-900"
